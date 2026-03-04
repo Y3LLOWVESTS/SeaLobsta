@@ -9,7 +9,7 @@
 
 SeaLobsta is a trading bot system designed to become trustworthy before it becomes live. It uses a deterministic SIM/paper engine and a “flight recorder” journal + replay GUI so strategies can be validated visually and mechanically before connecting real market data and broker APIs.
 
-SeaLobsta currently focuses on an offline-first “forensic loop” (SIM + journal + REPLAY) so we can prove correctness and usability **before** wiring real brokers and live data.
+SeaLobsta is intentionally **modular**: the project is structured to add new capabilities quickly, including support for multiple API integrations (market data, brokers, and other data sources—**including social media APIs**) as well as **AI-assisted analysis** and automation.
 
 ---
 
