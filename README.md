@@ -7,7 +7,7 @@
 >
 > This repository is an early, evolving preview of SeaLobsta. Expect breaking changes, incomplete features, rough edges, and frequent refactors.
 
-SeaLobsta is an **operator-first**, **event-driven**, **modular** trading research platform written in Rust. The core idea is to build *trustworthy* trading systems by making decisions **auditable**: every run can be recorded, replayed, and visually inspected in the GUI.
+SeaLobsta is a trading bot system designed to become trustworthy before it becomes live. It uses a deterministic SIM/paper engine and a “flight recorder” journal + replay GUI so strategies can be validated visually and mechanically before connecting real market data and broker APIs.
 
 SeaLobsta currently focuses on an offline-first “forensic loop” (SIM + journal + REPLAY) so we can prove correctness and usability **before** wiring real brokers and live data.
 
