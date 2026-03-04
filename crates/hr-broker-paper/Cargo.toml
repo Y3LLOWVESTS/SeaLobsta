@@ -1,0 +1,12 @@
+# crates/hr-broker-paper/Cargo.toml
+
+[package]
+name = "hr-broker-paper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hr-broker = { path = "../hr-broker" }
+hr-core = { path = "../hr-core" }
+hr-bus = { path = "../hr-bus" }
+rand = "0.8"

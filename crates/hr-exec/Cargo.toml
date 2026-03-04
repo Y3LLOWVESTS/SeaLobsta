@@ -1,0 +1,13 @@
+# crates/hr-exec/Cargo.toml
+
+[package]
+name = "hr-exec"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+hr-core = { path = "../hr-core" }
+hr-broker = { path = "../hr-broker" }

@@ -1,0 +1,146 @@
+// crates/hr-patterns/src/detectors/channel_wedge.rs
+
+use crate::context::PatternContext;
+use crate::score::{self, weighted01, Calibration};
+use hr_core::{Bias, WhyPoint};
+
+use super::Detection;
+
+/// Wedge breakout detector (Rising Wedge bearish, Falling Wedge bullish).
+/// Conservative: requires a breakout on the last close.
+pub fn detect(ctx: &PatternContext) -> Option<Detection> {
+    let n = ctx.candles.len();
+    if n < 90 {
+        return None;
+    }
+
+    let atr = ctx.atr();
+    if atr <= 0.0 {
+        return None;
+    }
+
+    let lookback = 180usize.min(n);
+    let lr = 2usize;
+
+    let highs = ctx.pivot_highs(lookback, lr);
+    let lows = ctx.pivot_lows(lookback, lr);
+
+    if highs.len() < 4 || lows.len() < 4 {
+        return None;
+    }
+
+    let last = ctx.last()?;
+    let close = last.close;
+
+    // Use last two pivot highs/lows for slope estimates
+    let (h1i, h1) = highs[highs.len() - 2];
+    let (h2i, h2) = highs[highs.len() - 1];
+    let (l1i, l1) = lows[lows.len() - 2];
+    let (l2i, l2) = lows[lows.len() - 1];
+
+    let dh = h2 - h1;
+    let dl = l2 - l1;
+
+    let dt_h = (h2i as f64 - h1i as f64).max(1.0);
+    let dt_l = (l2i as f64 - l1i as f64).max(1.0);
+
+    let slope_h = dh / dt_h;
+    let slope_l = dl / dt_l;
+
+    // Range narrowing proxy (compare early vs late range)
+    let (rh, rl) = ctx.recent_high_low(lookback);
+    let range = (rh - rl).abs().max(1e-12);
+
+    // Bounds (approx): recent pivots
+    let res = h2.max(h1);
+    let sup = l2.min(l1);
+
+    // Breakout thresholds
+    let up_break = close >= res + 0.12 * atr;
+    let dn_break = close <= sup - 0.12 * atr;
+
+    // Rising wedge: both slopes up, but lows rising faster than highs => narrowing upward wedge (bearish on break down)
+    let rising_wedge = slope_h > 0.0 && slope_l > 0.0 && slope_l > slope_h * 1.05;
+
+    // Falling wedge: both slopes down, but highs falling faster than lows => narrowing downward wedge (bullish on break up)
+    let falling_wedge = slope_h < 0.0 && slope_l < 0.0 && slope_h < slope_l * 1.05;
+
+    let cal = Calibration::new(0.44, 0.90, 1.85);
+
+    if rising_wedge && dn_break {
+        let break_strength = ((sup - close) / atr) as f32;
+        let raw = score_wedge_raw(ctx, range, break_strength);
+        let mut why = Vec::new();
+        why.push(WhyPoint {
+            short: "Wedge".to_string(),
+            detail: format!(
+                "rising wedge: slope_h={:.6} slope_l={:.6} (l>h), break down",
+                slope_h, slope_l
+            ),
+            weight: 0.16,
+        });
+
+        return Some(Detection::from_raw(
+            "Rising Wedge",
+            Bias::Bearish,
+            raw,
+            cal,
+            Some(format!("Invalidate > {:.4}", sup + 0.75 * atr)),
+            Some(format!("Target ~ {:.4}", close - 2.0 * atr)),
+            why,
+        ));
+    }
+
+    if falling_wedge && up_break {
+        let break_strength = ((close - res) / atr) as f32;
+        let raw = score_wedge_raw(ctx, range, break_strength);
+        let mut why = Vec::new();
+        why.push(WhyPoint {
+            short: "Wedge".to_string(),
+            detail: format!(
+                "falling wedge: slope_h={:.6} slope_l={:.6} (h more neg), break up",
+                slope_h, slope_l
+            ),
+            weight: 0.16,
+        });
+
+        return Some(Detection::from_raw(
+            "Falling Wedge",
+            Bias::Bullish,
+            raw,
+            cal,
+            Some(format!("Invalidate < {:.4}", res - 0.75 * atr)),
+            Some(format!("Target ~ {:.4}", close + 2.0 * atr)),
+            why,
+        ));
+    }
+
+    None
+}
+
+fn score_wedge_raw(ctx: &PatternContext, range: f64, break_strength: f32) -> f32 {
+    let atr = ctx.atr().max(1e-9);
+    let atr_pct = ctx.atr_pct() as f32;
+
+    let break_s = score::clamp01(break_strength / 1.0);
+    let range_atr = (range / atr) as f32;
+
+    // Prefer wedges that aren’t microscopic, but not absurdly huge either
+    let range_s = if range_atr <= 1.0 {
+        0.15
+    } else if range_atr < 2.0 {
+        0.15 + 0.85 * (range_atr - 1.0)
+    } else if range_atr <= 7.0 {
+        1.0
+    } else {
+        0.65
+    };
+
+    let vol_pen = score::clamp01((atr_pct / 0.03).max(0.0));
+
+    weighted01(&[
+        (0.50, break_s),
+        (0.30, range_s),
+        (0.20, 1.0 - 0.75 * vol_pen),
+    ])
+}

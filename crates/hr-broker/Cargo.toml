@@ -1,0 +1,9 @@
+# crates/hr-broker/Cargo.toml
+
+[package]
+name = "hr-broker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hr-core = { path = "../hr-core" }

@@ -1,0 +1,9 @@
+[package]
+name = "hr-features"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+
+[dependencies]
+hr-core = { path = "../hr-core" }
+serde = { version = "1", features = ["derive"] }

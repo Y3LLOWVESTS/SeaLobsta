@@ -1,0 +1,135 @@
+# =========================
+# HoodRunner .gitignore
+# =========================
+
+# --- Rust / Cargo ---
+/target/
+**/target/
+Cargo.lock
+# If you decide to commit Cargo.lock for a binary app, remove the line above.
+
+# Rust analyzer / incremental / coverage
+**/*.rlib
+**/*.rmeta
+**/*.d
+**/*.gcda
+**/*.gcno
+**/*.profraw
+**/*.profdata
+**/coverage/
+**/coverage-*
+**/tarpaulin-report.html
+**/lcov.info
+
+# --- Logs / runtime artifacts ---
+*.log
+logs/
+**/logs/
+*.trace
+*.out
+*.err
+*.pid
+
+# --- Local databases / data captures ---
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+captures/
+replays/
+artifacts/
+tmp/
+temp/
+.cache/
+.cache-*
+
+# --- Secrets / local config overrides ---
+.env
+.env.*
+!.env.example
+secrets/
+**/secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.der
+*.jks
+
+# Local config overrides (keep example configs committed)
+configs/*.local.*
+configs/local.*
+configs/*.secret.*
+configs/hoodrunner.toml
+configs/hoodrunner.yaml
+configs/hoodrunner.yml
+
+# --- OS junk ---
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# --- Editor / IDE ---
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/launch.json
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+*.bak
+
+# --- JetBrains / IntelliJ / CLion ---
+.idea/
+out/
+cmake-build-*/
+*.iws
+
+# --- Egui / native app build outputs (if any custom folders) ---
+# (keep generic — add more if you introduce specific build dirs)
+dist/
+build/
+bin/
+
+# --- Node / frontend (if later added, safe to ignore now) ---
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.parcel-cache/
+.next/
+.nuxt/
+.svelte-kit/
+turbo/
+.eslintcache
+
+# --- Python (if tooling/scripts appear later) ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- CI / tooling output ---
+*.tmp
+*.temp
+*.orig
+*.rej
+
+# --- macOS code signing / misc ---
+*.dSYM/
+
+# Others (temporary)
+codebundle.md 
+/docs 
+/scripts/make_codebundle.sh 

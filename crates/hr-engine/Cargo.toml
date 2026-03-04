@@ -1,0 +1,30 @@
+# crates/hr-engine/Cargo.toml
+
+[package]
+name = "hr-engine"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+hr-bus = { path = "../hr-bus" }
+hr-core = { path = "../hr-core" }
+hr-data = { path = "../hr-data" }
+hr-features = { path = "../hr-features" }
+hr-store = { path = "../hr-store" }
+hr-patterns = { path = "../hr-patterns" }
+hr-risk = { path = "../hr-risk" }
+
+# NEW: decision boundary
+hr-strategy = { path = "../hr-strategy" }
+
+hr-broker = { path = "../hr-broker" }
+hr-broker-paper = { path = "../hr-broker-paper" }
+
+# execution policy boundary
+hr-exec = { path = "../hr-exec" }
+
+tokio = { version = "1", features = ["sync"] }
+rand = "0.8"

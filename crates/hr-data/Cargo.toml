@@ -1,0 +1,15 @@
+# crates/hr-data/Cargo.toml
+
+[package]
+name = "hr-data"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+
+[dependencies]
+hr-core = { path = "../hr-core" }
+
+# If your workspace already defines these in [workspace.dependencies],
+# you can switch these to `{ workspace = true }`.
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
