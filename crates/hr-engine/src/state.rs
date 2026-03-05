@@ -1,73 +1,11 @@
 // crates/hr-engine/src/state.rs
 
 use crate::context::{parse_timeframe_label, EngineFocus};
-use hr_core::*;
-use rand::{rngs::StdRng, SeedableRng};
-use std::collections::{BTreeMap, VecDeque};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-// SimOpenOrder comes from hr-broker (broker seam).
 use hr_broker::SimOpenOrder;
-
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::from_secs(0))
-        .as_secs()
-}
-
-fn env_f32(k: &str) -> Option<f32> {
-    std::env::var(k).ok().and_then(|s| s.trim().parse::<f32>().ok())
-}
-
-fn env_u64(k: &str) -> Option<u64> {
-    std::env::var(k).ok().and_then(|s| s.trim().parse::<u64>().ok())
-}
-
-fn env_bool(k: &str) -> Option<bool> {
-    std::env::var(k).ok().map(|v| {
-        let s = v.trim();
-        s == "1"
-            || s.eq_ignore_ascii_case("true")
-            || s.eq_ignore_ascii_case("yes")
-            || s.eq_ignore_ascii_case("y")
-            || s.eq_ignore_ascii_case("on")
-    })
-}
-
-fn env_strategy_id(k: &str) -> Option<StrategyId> {
-    std::env::var(k).ok().and_then(|s| {
-        let s = s.trim().to_lowercase();
-        match s.as_str() {
-            "baseline" => Some(StrategyId::Baseline),
-            "regime_switch" | "regime" | "switch" => Some(StrategyId::RegimeSwitch),
-            _ => None,
-        }
-    })
-}
-
-fn decision_cfg_from_env() -> DecisionConfig {
-    let mut cfg = DecisionConfig::default();
-
-    if let Some(v) = env_strategy_id("HOODRUNNER_STRATEGY") {
-        cfg.strategy = v;
-    }
-    if let Some(v) = env_f32("HOODRUNNER_ENTER_CONF") {
-        cfg.enter_conf = v;
-    }
-    if let Some(v) = env_f32("HOODRUNNER_EXIT_CONF") {
-        cfg.exit_conf = v;
-    }
-    if let Some(v) = env_bool("HOODRUNNER_TRADE_ALL") {
-        cfg.trade_all = v;
-    }
-    // NEW
-    if let Some(v) = env_u64("HOODRUNNER_MIN_HOLD_SECS") {
-        cfg.min_hold_secs = v;
-    }
-
-    cfg.sanitized()
-}
+use hr_core::*;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntentKind {
@@ -105,7 +43,6 @@ pub struct EngineState {
     pub tick: u64,
 
     /// Accelerated SIM time (epoch secs).
-    /// We advance this by +1 each engine tick (so SIM time runs 5x real time at 200ms/tick).
     pub sim_epoch_secs: u64,
 
     // -------------------------
@@ -120,7 +57,7 @@ pub struct EngineState {
 
     // explainability caches
     pub last_detail: BTreeMap<String, PatternTop>,
-    pub last_status: BTreeMap<String, SymbolStatus>, // truth source for persistence/replay
+    pub last_status: BTreeMap<String, SymbolStatus>,
     pub last_intent: BTreeMap<String, IntentStatus>,
     pub last_action: BTreeMap<String, ActionStatus>,
 
@@ -134,12 +71,12 @@ pub struct EngineState {
     pub pending_intent: Option<PendingIntent>,
     pub last_risk_verdict: Option<RiskVerdict>,
 
-    // C1 throttles/cooldowns
+    // throttles/cooldowns
     pub cooldown_until_epoch_secs: BTreeMap<String, u64>,
     pub last_intent_epoch_secs: BTreeMap<String, u64>,
     pub last_order_epoch_secs: BTreeMap<String, u64>,
 
-    /// NEW: when we last “entered” (used for min-hold gating).
+    /// when we last “entered” (used for min-hold gating)
     pub last_entry_epoch_secs: BTreeMap<String, u64>,
 
     // account tracking (SIM)
@@ -147,13 +84,9 @@ pub struct EngineState {
     pub account_cash: f64,
     pub account_realized_pnl: f64,
 
-    /// Peak equity since session start (for drawdown limits)
     pub account_peak_equity: f64,
 
-    /// Per-window latch to avoid spamming kill every tick while a breach remains true.
     pub kill_latched_until_epoch_secs: Option<u64>,
-
-    /// Episode-latched kill: when true, bot remains stopped until operator clears it.
     pub kill_active: bool,
     pub kill_episode_id: u64,
     pub kill_reason: Option<String>,
@@ -164,32 +97,31 @@ pub struct EngineState {
     pub market: hr_data::MarketSim,
     pub candles: hr_data::CandleCache,
 
-    // candle-derived features (per symbol, per timeframe)
+    // candle-derived features
     pub features: BTreeMap<(String, Timeframe), hr_features::FeatureSet>,
 
     // -------------------------
     // persistence (JSONL journal)
     // -------------------------
     pub journal: Option<hr_store::JsonlJournal>,
-
-    /// Last candle timestamp persisted per symbol (base timeframe).
     pub last_persisted_base_candle_ts: BTreeMap<String, u64>,
 
-    /// Dirty-gating for snapshot persistence (reduce journal churn)
     pub last_persisted_intent_sig: BTreeMap<String, u64>,
     pub last_persisted_action_sig: BTreeMap<String, u64>,
-
-    // dirty-gates for truth surfaces
     pub last_persisted_detail_sig: BTreeMap<String, u64>,
     pub last_persisted_status_sig: BTreeMap<String, u64>,
 
-    // dirty-gate config snapshots
     pub last_persisted_decision_cfg_sig: u64,
 }
 
 impl EngineState {
+    // These were legacy defaults before throttle/cooldown moved into DecisionConfig.
+    // Keep for reference, but silence dead_code warnings.
+    #[allow(dead_code)]
     pub const MIN_INTENT_INTERVAL_SECS: u64 = 5;
+    #[allow(dead_code)]
     pub const COOLDOWN_AFTER_EXIT_SECS: u64 = 45;
+    #[allow(dead_code)]
     pub const COOLDOWN_AFTER_REJECT_SECS: u64 = 8;
 
     pub fn new() -> Self {
@@ -202,7 +134,6 @@ impl EngineState {
             "LINK-USD".to_string(),
         ];
 
-        // Focus defaults (can be overridden by env)
         let default_symbol = "BTC-USD".to_string();
         let focus_symbol = std::env::var("HOODRUNNER_FOCUS_SYMBOL")
             .ok()
@@ -244,15 +175,12 @@ impl EngineState {
 
         let start_epoch_secs = now_epoch_secs();
 
-        // SIM starting equity
         let start_equity = 10_000.0;
 
-        // Candle-driven market sim (base=15s)
         let base_tf = Timeframe::S15;
         let candles = hr_data::CandleCache::new(base_tf);
         let market = hr_data::MarketSim::new(base_tf, &symbols);
 
-        // Optional journal path from env.
         let journal = std::env::var("HOODRUNNER_JOURNAL")
             .ok()
             .and_then(|p| hr_store::JsonlJournal::open(p).ok());
@@ -292,6 +220,7 @@ impl EngineState {
             cooldown_until_epoch_secs: BTreeMap::new(),
             last_intent_epoch_secs: BTreeMap::new(),
             last_order_epoch_secs: BTreeMap::new(),
+
             last_entry_epoch_secs: BTreeMap::new(),
 
             account_start_equity: start_equity,
@@ -314,7 +243,6 @@ impl EngineState {
 
             last_persisted_intent_sig: BTreeMap::new(),
             last_persisted_action_sig: BTreeMap::new(),
-
             last_persisted_detail_sig: BTreeMap::new(),
             last_persisted_status_sig: BTreeMap::new(),
 
@@ -322,44 +250,44 @@ impl EngineState {
         }
     }
 
-    /// Note: your engine uses accelerated SIM time; ingest advances sim_epoch_secs.
     pub fn now_epoch_secs(&self) -> u64 {
         self.sim_epoch_secs
     }
 
     pub fn account_equity(&self) -> f64 {
-        let mut eq = self.account_cash + self.account_realized_pnl;
-        for sym in self.symbols.iter() {
-            let qty = *self.pos_qty.get(sym).unwrap_or(&0.0);
+        let mut eq = self.account_cash;
+        for (sym, qty) in self.pos_qty.iter() {
             let mark = *self.pos_mark.get(sym).unwrap_or(&0.0);
             eq += qty * mark;
         }
         eq
     }
 
-    pub fn set_cooldown_secs(&mut self, sym: &str, secs: u64) {
-        let until = self.now_epoch_secs().saturating_add(secs);
-        self.cooldown_until_epoch_secs.insert(sym.to_string(), until);
-        self.bot.state = BotState::Cooldown;
-    }
-
     pub fn cooldown_remaining_secs(&self, sym: &str) -> u64 {
         let now = self.now_epoch_secs();
         let until = *self.cooldown_until_epoch_secs.get(sym).unwrap_or(&0);
-        if until <= now {
-            0
-        } else {
-            until - now
-        }
+        if until > now { until - now } else { 0 }
+    }
+
+    pub fn set_cooldown_secs(&mut self, sym: &str, secs: u64) {
+        let now = self.now_epoch_secs();
+        self.cooldown_until_epoch_secs
+            .insert(sym.to_string(), now.saturating_add(secs));
     }
 
     pub fn can_emit_new_intent(&self, sym: &str) -> bool {
         if self.cooldown_remaining_secs(sym) > 0 {
             return false;
         }
+
+        let min_interval = self.decision_cfg.throttle.min_intent_interval_secs;
+        if min_interval == 0 {
+            return true;
+        }
+
         let now = self.now_epoch_secs();
         let last = *self.last_intent_epoch_secs.get(sym).unwrap_or(&0);
-        if last > 0 && now.saturating_sub(last) < Self::MIN_INTENT_INTERVAL_SECS {
+        if last > 0 && now.saturating_sub(last) < min_interval {
             return false;
         }
         true
@@ -405,4 +333,76 @@ impl EngineState {
     pub fn open_order_sides(&self, sym: &str) -> OpenSides {
         self.open_sides(sym)
     }
+}
+
+fn decision_cfg_from_env() -> DecisionConfig {
+    let mut cfg = DecisionConfig::default();
+
+    if let Some(v) = env_strategy_id("HOODRUNNER_STRATEGY") {
+        cfg.strategy = v;
+    }
+    if let Some(v) = env_f32("HOODRUNNER_ENTER_CONF") {
+        cfg.enter_conf = v;
+    }
+    if let Some(v) = env_f32("HOODRUNNER_EXIT_CONF") {
+        cfg.exit_conf = v;
+    }
+    if let Some(v) = env_bool("HOODRUNNER_TRADE_ALL") {
+        cfg.trade_all = v;
+    }
+    if let Some(v) = env_u64("HOODRUNNER_MIN_HOLD_SECS") {
+        cfg.min_hold_secs = v;
+    }
+
+    if let Some(v) = env_u64("HOODRUNNER_MIN_INTENT_INTERVAL_SECS") {
+        cfg.throttle.min_intent_interval_secs = v;
+    }
+    if let Some(v) = env_u64("HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS") {
+        cfg.throttle.cooldown_after_exit_secs = v;
+    }
+    if let Some(v) = env_u64("HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS") {
+        cfg.throttle.cooldown_after_reject_secs = v;
+    }
+
+    cfg.sanitized()
+}
+
+fn env_strategy_id(k: &str) -> Option<StrategyId> {
+    let v = std::env::var(k).ok()?;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "baseline" => Some(StrategyId::Baseline),
+        "regime_switch" | "regimeswitch" => Some(StrategyId::RegimeSwitch),
+        _ => None,
+    }
+}
+
+fn env_f32(k: &str) -> Option<f32> {
+    std::env::var(k).ok().and_then(|s| s.trim().parse::<f32>().ok())
+}
+
+fn env_u64(k: &str) -> Option<u64> {
+    std::env::var(k).ok().and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn env_bool(k: &str) -> Option<bool> {
+    std::env::var(k).ok().and_then(|s| {
+        let v = s.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "1" | "true" | "yes" | "y" | "on" => Some(true),
+            "0" | "false" | "no" | "n" | "off" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+fn now_epoch_secs() -> u64 {
+    wall_epoch_secs()
+}
+
+pub fn wall_epoch_secs() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }

@@ -13,6 +13,8 @@ SeaLobsta is intentionally **modular**: the project is structured to add new cap
 
 ---
 
+<img src="assets/screenshot.png" alt="SeaLobsta Operator Console" width="900">
+
 ## Internal Codename Note
 
 **“HoodRunner”** was the internal codename used during early development. You may still see `HOODRUNNER_*` environment variables and internal identifiers in the code. The user-facing name is **SeaLobsta**.

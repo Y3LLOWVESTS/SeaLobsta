@@ -3,10 +3,10 @@
 use crate::state::{EngineState, IntentKind};
 use hr_bus::EngineEvent;
 use hr_core::*;
-use std::collections::BTreeMap;
+use hr_store::schema::JournalRecord;
 
 // Broker seam (SIM)
-use hr_broker::Broker;
+use hr_broker::{Broker, BrokerCaps};
 use hr_broker_paper::{PaperBroker, PaperCtx};
 
 // Exec policy seam
@@ -30,12 +30,31 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
     }
 
     if state.bot.flatten_armed {
-        let sym = state.focus.symbol.clone();
-        let qty = *state.pos_qty.get(&sym).unwrap_or(&0.0);
+        // Flatten is a safety action: flatten ALL symbols with an open position.
+        // (Focus-only flatten caused false safety in trade_all mode + kill episodes.)
+        let mut total_orders = 0usize;
 
-        if qty > 1e-9 {
-            let mut ctx = paper_ctx(state);
-            let order_id = broker.place_market(&mut ctx, &sym, OrderSide::Sell, qty);
+        let syms: Vec<String> = state.symbols.clone();
+        for sym in syms {
+            let qty = *state.pos_qty.get(&sym).unwrap_or(&0.0);
+            if qty <= 1e-9 {
+                continue;
+            }
+
+            let order_id = {
+                let mut ctx = paper_ctx(state);
+                broker.place_market(&mut ctx, &sym, OrderSide::Sell, qty)
+            };
+            total_orders += 1;
+
+            // Truth surfaces (GUI/replay)
+            let action = ActionStatus {
+                symbol: sym.clone(),
+                action: "flatten".to_string(),
+                detail: format!("SIM market SELL {:.4} (ord #{order_id})", qty),
+            };
+            state.last_action.insert(sym.clone(), action.clone());
+            bus.publish_event(EngineEvent::Action(action));
 
             bus.publish_event(EngineEvent::Log(LogEntry {
                 epoch_secs: state.now_epoch_secs(),
@@ -44,10 +63,34 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
                 message: format!("Flatten executed (SIM): placed exit order #{order_id}"),
             }));
 
+            // Durable plan event (so summary/report can join order_id -> fills)
+            emit_exec_planned(
+                state,
+                bus,
+                &sym,
+                order_id,
+                hr_exec::PlannedOrderKind::Flatten,
+                OrderSide::Sell,
+                OrderType::Market,
+                qty,
+                "operator: flatten(arm)".to_string(),
+                "operator: flatten(arm)".to_string(),
+                "operator: flatten(arm)".to_string(),
+            );
+
             state.note_order_now(&sym);
         }
 
+        bus.publish_event(EngineEvent::Log(LogEntry {
+            epoch_secs: state.now_epoch_secs(),
+            level: LogLevel::Warn,
+            symbol: None,
+            message: format!("Flatten(arm) executed across symbols: {total_orders} order(s) placed"),
+        }));
+
         state.bot.flatten_armed = false;
+        state.pending_intent = None;
+        state.last_risk_verdict = None;
     }
 
     execute_intent_if_approved(state, bus, &mut broker);
@@ -64,14 +107,14 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
         };
 
         if exited_to_flat {
-            state.set_cooldown_secs(&sym, EngineState::COOLDOWN_AFTER_EXIT_SECS);
+            state.set_cooldown_secs(&sym, state.decision_cfg.throttle.cooldown_after_exit_secs);
             bus.publish_event(EngineEvent::Log(LogEntry {
                 epoch_secs: state.now_epoch_secs(),
                 level: LogLevel::Info,
                 symbol: Some(sym.clone()),
                 message: format!(
                     "Cooldown set: {sym} {}s (post-exit)",
-                    EngineState::COOLDOWN_AFTER_EXIT_SECS
+                    state.decision_cfg.throttle.cooldown_after_exit_secs
                 ),
             }));
         }
@@ -124,7 +167,7 @@ fn execute_intent_if_approved(state: &mut EngineState, bus: &hr_bus::Bus, broker
     };
 
     let ctx = ExecContext {
-        quote: Some(quote.clone()),
+        quote: Some(quote),
         pos_qty: *state.pos_qty.get(&sym).unwrap_or(&0.0),
         has_open_orders: state.has_open_orders(&sym),
         entry_qty_override,
@@ -151,14 +194,14 @@ fn execute_intent_if_approved(state: &mut EngineState, bus: &hr_bus::Bus, broker
             }));
 
             if rj.apply_reject_cooldown {
-                state.set_cooldown_secs(&sym, EngineState::COOLDOWN_AFTER_REJECT_SECS);
+                state.set_cooldown_secs(&sym, state.decision_cfg.throttle.cooldown_after_reject_secs);
                 bus.publish_event(EngineEvent::Log(LogEntry {
                     epoch_secs: state.now_epoch_secs(),
                     level: LogLevel::Info,
                     symbol: Some(sym.clone()),
                     message: format!(
                         "Cooldown set: {sym} {}s (exec reject)",
-                        EngineState::COOLDOWN_AFTER_REJECT_SECS
+                        state.decision_cfg.throttle.cooldown_after_reject_secs
                     ),
                 }));
             }
@@ -175,6 +218,21 @@ fn execute_intent_if_approved(state: &mut EngineState, bus: &hr_bus::Bus, broker
             let mut pctx = paper_ctx(state);
             broker.place_market(&mut pctx, &o.symbol, o.side, o.qty)
         };
+
+        // Durable ExecPlanned event (and persist immediately)
+        emit_exec_planned(
+            state,
+            bus,
+            &sym,
+            order_id,
+            o.kind,
+            o.side,
+            o.order_type,
+            o.qty,
+            pi.reason.clone(),
+            v.reason.clone(),
+            plan.exec_reason.clone(),
+        );
 
         // Stamp entry time for min-hold gate
         if matches!(pi.kind, IntentKind::EnterLong) {
@@ -226,15 +284,13 @@ fn execute_intent_if_approved(state: &mut EngineState, bus: &hr_bus::Bus, broker
     state.last_risk_verdict = None;
 }
 
-/// Optional ATR sizing override:
-/// - enabled with `HOODRUNNER_ATR_SIZING=1`
-/// - uses `HOODRUNNER_RISK_PER_TRADE`, `HOODRUNNER_STOP_ATR_MULT`, `HOODRUNNER_MAX_POS_FRAC`
-/// - floors to broker qty precision so strict precision won’t reject
+/// Optional ATR sizing override (env-gated).
+/// Mirrors the existing v0.1 behavior from the repo, but returns `Option<f64>` for ExecContext.
 fn compute_entry_qty_override(
     state: &EngineState,
     sym: &str,
     mark: f64,
-    caps: &hr_broker::BrokerCaps,
+    caps: &BrokerCaps,
 ) -> Option<f64> {
     if !env_bool("HOODRUNNER_ATR_SIZING") {
         return None;
@@ -258,9 +314,13 @@ fn compute_entry_qty_override(
         return None;
     }
 
-    let risk_per_trade = env_f64("HOODRUNNER_RISK_PER_TRADE").unwrap_or(0.01).clamp(0.0, 1.0);
+    let risk_per_trade = env_f64("HOODRUNNER_RISK_PER_TRADE")
+        .unwrap_or(0.01)
+        .clamp(0.0, 1.0);
     let stop_atr_mult = env_f64("HOODRUNNER_STOP_ATR_MULT").unwrap_or(2.0).max(0.01);
-    let max_pos_frac = env_f64("HOODRUNNER_MAX_POS_FRAC").unwrap_or(0.25).clamp(0.0, 1.0);
+    let max_pos_frac = env_f64("HOODRUNNER_MAX_POS_FRAC")
+        .unwrap_or(0.25)
+        .clamp(0.0, 1.0);
 
     // Risk $ per trade
     let risk_dollars = equity * risk_per_trade;
@@ -282,6 +342,21 @@ fn compute_entry_qty_override(
 
     if !qty.is_finite() || qty <= 0.0 {
         return None;
+    }
+
+    // Respect broker min_qty/min_notional when present
+    if let Some(minq) = caps.min_qty {
+        if minq.is_finite() && minq > 0.0 {
+            qty = qty.max(minq);
+        }
+    }
+    if let Some(minn) = caps.min_notional {
+        if minn.is_finite() && minn > 0.0 {
+            let qmin = minn / mark;
+            if qmin.is_finite() && qmin > 0.0 {
+                qty = qty.max(qmin);
+            }
+        }
     }
 
     // Floor to broker precision so strict precision won't reject.
@@ -328,6 +403,70 @@ fn env_f64(k: &str) -> Option<f64> {
     std::env::var(k).ok().and_then(|s| s.trim().parse::<f64>().ok())
 }
 
+fn emit_exec_planned(
+    state: &mut EngineState,
+    bus: &hr_bus::Bus,
+    symbol: &str,
+    order_id: OrderId,
+    kind: hr_exec::PlannedOrderKind,
+    side: OrderSide,
+    order_type: OrderType,
+    qty: f64,
+    intent_reason: String,
+    risk_reason: String,
+    exec_reason: String,
+) {
+    let qty_src = extract_qty_src(&exec_reason);
+
+    let plan = hr_bus::ExecPlanView {
+        epoch_secs: state.now_epoch_secs(),
+        order_id,
+        kind: match kind {
+            hr_exec::PlannedOrderKind::Entry => "entry".to_string(),
+            hr_exec::PlannedOrderKind::Exit => "exit".to_string(),
+            hr_exec::PlannedOrderKind::Flatten => "flatten".to_string(),
+        },
+        side,
+        order_type,
+        qty,
+        qty_src,
+        intent_reason,
+        risk_reason,
+        exec_reason,
+    };
+
+    let ev = EngineEvent::ExecPlanned {
+        symbol: symbol.to_string(),
+        plan: plan.clone(),
+    };
+
+    // Publish for live GUI
+    bus.publish_event(ev.clone());
+
+    // Persist immediately so paper/backtest journals contain the plan even if snapshot cadence is low.
+    if let Some(j) = state.journal.as_mut() {
+        let rec = JournalRecord::Event(ev);
+        let _ = j.append(&rec);
+    }
+}
+
+/// Parse qty source from exec_reason (emitted by hr-exec).
+/// Expected formats include `qty_src=override` or `qty_src=legacy`.
+fn extract_qty_src(exec_reason: &str) -> Option<String> {
+    let needle = "qty_src=";
+    let i = exec_reason.find(needle)?;
+    let rest = &exec_reason[i + needle.len()..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == ';' || c == ',' || c == ')')
+        .unwrap_or(rest.len());
+    let v = rest[..end].trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
 fn paper_ctx(state: &mut EngineState) -> PaperCtx<'_> {
     PaperCtx {
         now_epoch_secs: state.now_epoch_secs(),
@@ -342,7 +481,3 @@ fn paper_ctx(state: &mut EngineState) -> PaperCtx<'_> {
         account_realized_pnl: &mut state.account_realized_pnl,
     }
 }
-
-// Ensure this file still compiles even if clippy warns about unused imports in future.
-#[allow(dead_code)]
-fn _touch(_: &BTreeMap<String, String>) {}

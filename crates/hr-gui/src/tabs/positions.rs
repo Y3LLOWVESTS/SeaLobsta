@@ -24,7 +24,6 @@ pub fn positions_panel(ui: &mut egui::Ui, m: &UiModel) {
     if let Some(i) = &m.intent {
         ui.label(format!("{}: {}", i.intent, i.reason));
 
-        // NEW: show exact pattern snapshot used for this intent
         if let (Some(name), Some(tf), Some(bias), Some(conf)) = (
             i.pattern_name.as_deref(),
             i.pattern_timeframe,
@@ -47,6 +46,23 @@ pub fn positions_panel(ui: &mut egui::Ui, m: &UiModel) {
     ui.heading("Last action");
     if let Some(a) = &m.action {
         ui.label(format!("{}: {}", a.action, a.detail));
+    } else {
+        ui.monospace("—");
+    }
+
+    ui.add_space(6.0);
+    ui.heading("Last exec plan");
+    if let Some(p) = &m.exec_plan {
+        ui.monospace(format!(
+            "t={} | ord #{} | {} {} {:.4} | qty_src={} | exec={}",
+            p.epoch_secs,
+            p.order_id,
+            p.order_type.label(),
+            p.side.label(),
+            p.qty,
+            p.qty_src.clone().unwrap_or_else(|| "?".to_string()),
+            p.exec_reason
+        ));
     } else {
         ui.monospace("—");
     }

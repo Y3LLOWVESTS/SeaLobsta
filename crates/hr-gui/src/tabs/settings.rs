@@ -55,6 +55,37 @@ pub fn settings_panel(ui: &mut egui::Ui, bus: &hr_bus::Bus, m: &mut UiModel) {
         );
         ui.monospace("Prevents instant entry+exit churn (especially in dense backtests).");
 
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.label("Throughput / cooldown knobs (per symbol)");
+        ui.add(
+            egui::Slider::new(
+                &mut m.decision_cfg_draft.throttle.min_intent_interval_secs,
+                0..=60,
+            )
+            .text("Min seconds between intents")
+            .clamp_to_range(true),
+        );
+        ui.add(
+            egui::Slider::new(
+                &mut m.decision_cfg_draft.throttle.cooldown_after_exit_secs,
+                0..=300,
+            )
+            .text("Cooldown after exit (secs)")
+            .clamp_to_range(true),
+        );
+        ui.add(
+            egui::Slider::new(
+                &mut m.decision_cfg_draft.throttle.cooldown_after_reject_secs,
+                0..=120,
+            )
+            .text("Cooldown after reject (secs)")
+            .clamp_to_range(true),
+        );
+        ui.monospace("Tip: set cooldowns lower to generate more closed trades during evaluation runs.");
+
         // sanitize any weirdness
         m.decision_cfg_draft = m.decision_cfg_draft.clone().sanitized();
         m.mark_decision_cfg_dirty();
@@ -85,6 +116,9 @@ pub fn settings_panel(ui: &mut egui::Ui, bus: &hr_bus::Bus, m: &mut UiModel) {
                 demo.exit_conf = 0.55;
                 demo.trade_all = true;
                 demo.min_hold_secs = 20;
+                demo.throttle.min_intent_interval_secs = 1;
+                demo.throttle.cooldown_after_exit_secs = 8;
+                demo.throttle.cooldown_after_reject_secs = 2;
                 m.decision_cfg_draft = demo.sanitized();
                 m.mark_decision_cfg_dirty();
             }
@@ -96,12 +130,15 @@ pub fn settings_panel(ui: &mut egui::Ui, bus: &hr_bus::Bus, m: &mut UiModel) {
 
         ui.label("Applied (engine truth):");
         ui.monospace(format!(
-            "strategy={}  enter={:.2}  exit={:.2}  trade_all={}  min_hold={}s",
+            "strategy={}  enter={:.2}  exit={:.2}  trade_all={}  min_hold={}s  throttle(min_intent={}s exit_cd={}s reject_cd={}s)",
             m.decision_cfg.strategy.label(),
             m.decision_cfg.enter_conf,
             m.decision_cfg.exit_conf,
             m.decision_cfg.trade_all,
-            m.decision_cfg.min_hold_secs
+            m.decision_cfg.min_hold_secs,
+            m.decision_cfg.throttle.min_intent_interval_secs,
+            m.decision_cfg.throttle.cooldown_after_exit_secs,
+            m.decision_cfg.throttle.cooldown_after_reject_secs
         ));
 
         if m.decision_cfg_dirty {

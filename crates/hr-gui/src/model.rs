@@ -1,6 +1,6 @@
 // crates/hr-gui/src/model.rs
 
-use hr_bus::EngineEvent;
+use hr_bus::{EngineEvent, ExecPlanView};
 use hr_core::*;
 use hr_store::schema::JournalRecord;
 use std::collections::{BTreeMap, VecDeque};
@@ -43,6 +43,10 @@ pub struct UiModel {
     pub position: Option<PositionStatus>,
     pub intent: Option<IntentStatus>,
     pub action: Option<ActionStatus>,
+
+    // NEW: exec plan cache (durable per-order plan event keyed by order_id)
+    pub exec_plan_by_symbol: BTreeMap<String, ExecPlanView>,
+    pub exec_plan: Option<ExecPlanView>,
 
     pub orders: Vec<OrderView>,
     pub fills: VecDeque<FillView>,
@@ -113,6 +117,9 @@ impl UiModel {
             intent: None,
             action: None,
 
+            exec_plan_by_symbol: BTreeMap::new(),
+            exec_plan: None,
+
             orders: vec![],
             fills: VecDeque::new(),
 
@@ -151,6 +158,9 @@ impl UiModel {
 
         // Instant UI: show cached PatternTop for this symbol (if we have one)
         self.pattern_detail = self.pattern_detail_by_symbol.get(&sym).cloned();
+
+        // show cached exec plan (if any)
+        self.exec_plan = self.exec_plan_by_symbol.get(&sym).cloned();
 
         self.position = None;
         self.intent = None;
@@ -250,7 +260,6 @@ impl UiModel {
                 self.symbol_status.insert(s.symbol.clone(), s);
             }
             EngineEvent::PatternDetail { symbol, detail } => {
-                // Cache per-symbol detail for watchlist [OL] and instant selection UI
                 self.pattern_detail_by_symbol
                     .insert(symbol.clone(), detail.clone());
 
@@ -274,9 +283,12 @@ impl UiModel {
                 }
             }
 
-            // NEW (safe to ignore for now): durable per-order plan event keyed by order_id.
-            // Later we can surface this in the UI (e.g., show qty_src / exec_reason).
-            EngineEvent::ExecPlanned { .. } => {}
+            EngineEvent::ExecPlanned { symbol, plan } => {
+                self.exec_plan_by_symbol.insert(symbol.clone(), plan.clone());
+                if symbol == self.selected_symbol {
+                    self.exec_plan = Some(plan);
+                }
+            }
 
             EngineEvent::OrdersSnapshot { symbol, orders } => {
                 if symbol == self.selected_symbol {

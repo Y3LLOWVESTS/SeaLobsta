@@ -193,20 +193,18 @@ fn set_reject(
         reason: why.to_string(),
     });
 
-    // C1: short cooldown after rejects
     if apply_reject_cooldown {
-        state.set_cooldown_secs(sym, EngineState::COOLDOWN_AFTER_REJECT_SECS);
+        state.set_cooldown_secs(sym, state.decision_cfg.throttle.cooldown_after_reject_secs);
         bus.publish_event(EngineEvent::Log(LogEntry {
             epoch_secs: state.now_epoch_secs(),
             level: LogLevel::Info,
             symbol: Some(sym.to_string()),
             message: format!(
                 "Cooldown set: {sym} {}s (risk reject)",
-                EngineState::COOLDOWN_AFTER_REJECT_SECS
+                state.decision_cfg.throttle.cooldown_after_reject_secs
             ),
         }));
     }
 
-    // Clear pending intent so we don't spam the same reject forever.
     state.pending_intent = None;
 }
