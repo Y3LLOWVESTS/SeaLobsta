@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 use hr_features::rsi_series;
 
 use super::Detection;
@@ -69,11 +69,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 let rsi_s = score::clamp01(((r2 - r1) / 12.0) as f32);
                 let rebound_s = score::clamp01(((close - p2) / (1.25 * atr)) as f32);
 
-                let raw = weighted01(&[
-                    (0.40, price_s),
-                    (0.40, rsi_s),
-                    (0.20, rebound_s),
-                ]);
+                let raw = weighted01(&[(0.40, price_s), (0.40, rsi_s), (0.20, rebound_s)]);
 
                 let inv = p2 - 0.60 * atr;
                 let tgt = close + 1.75 * atr;
@@ -93,7 +89,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                     weight: 0.10,
                 });
 
-                return Some(Detection::from_raw(
+                let mut det = Detection::from_raw(
                     "RSI Bull Divergence",
                     Bias::Bullish,
                     raw,
@@ -101,7 +97,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                     Some(format!("Invalidate < {:.4}", inv)),
                     Some(format!("Target ~ {:.4}", tgt)),
                     why,
-                ));
+                );
+
+                let t_p1 = ctx.candles.get(i1)?.ts_epoch_secs;
+                let t_p2 = ctx.candles.get(i2)?.ts_epoch_secs;
+
+                det.overlays = vec![
+                    PatternOverlay::segment(PatternOverlayKind::Guide, "DIV".to_string(), t_p1, p1, t_p2, p2),
+                    PatternOverlay::hline(PatternOverlayKind::Level, format!("PIV {:.4}", p2), p2),
+                    PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                    PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                ];
+
+                return Some(det);
             }
         }
     }
@@ -124,11 +132,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 let rsi_s = score::clamp01(((r1 - r2) / 12.0) as f32);
                 let fade_s = score::clamp01(((p2 - close) / (1.25 * atr)) as f32);
 
-                let raw = weighted01(&[
-                    (0.40, price_s),
-                    (0.40, rsi_s),
-                    (0.20, fade_s),
-                ]);
+                let raw = weighted01(&[(0.40, price_s), (0.40, rsi_s), (0.20, fade_s)]);
 
                 let inv = p2 + 0.60 * atr;
                 let tgt = close - 1.75 * atr;
@@ -148,7 +152,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                     weight: 0.10,
                 });
 
-                return Some(Detection::from_raw(
+                let mut det = Detection::from_raw(
                     "RSI Bear Divergence",
                     Bias::Bearish,
                     raw,
@@ -156,7 +160,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                     Some(format!("Invalidate > {:.4}", inv)),
                     Some(format!("Target ~ {:.4}", tgt)),
                     why,
-                ));
+                );
+
+                let t_p1 = ctx.candles.get(i1)?.ts_epoch_secs;
+                let t_p2 = ctx.candles.get(i2)?.ts_epoch_secs;
+
+                det.overlays = vec![
+                    PatternOverlay::segment(PatternOverlayKind::Guide, "DIV".to_string(), t_p1, p1, t_p2, p2),
+                    PatternOverlay::hline(PatternOverlayKind::Level, format!("PIV {:.4}", p2), p2),
+                    PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                    PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                ];
+
+                return Some(det);
             }
         }
     }

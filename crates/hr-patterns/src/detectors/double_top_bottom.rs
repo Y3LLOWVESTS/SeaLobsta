@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, Candle, WhyPoint};
+use hr_core::{Bias, Candle, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
@@ -100,7 +100,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                         });
                         why.append(&mut why_extra);
 
-                        return Some(Detection::from_raw(
+                        let mut det = Detection::from_raw(
                             "Double Top",
                             Bias::Bearish,
                             raw,
@@ -108,7 +108,38 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                             Some(format!("Invalidate > {:.4}", inv)),
                             Some(format!("Target ~ {:.4}", tgt)),
                             why,
-                        ));
+                        );
+
+                        // Structured overlays (no parsing required in GUI)
+                        let t0 = ts_at(ctx.candles, prev_idx);
+                        let t1 = last.ts_epoch_secs.max(t0 + 1);
+                        det.overlays = vec![
+                            PatternOverlay::zone(
+                                PatternOverlayKind::Guide,
+                                "TOP ZONE".to_string(),
+                                t0,
+                                t1,
+                                hi - tol,
+                                hi + tol,
+                            ),
+                            PatternOverlay::hline(
+                                PatternOverlayKind::Level,
+                                format!("NECK {:.4}", neckline),
+                                neckline,
+                            ),
+                            PatternOverlay::hline(
+                                PatternOverlayKind::Invalidation,
+                                format!("INV {:.4}", inv),
+                                inv,
+                            ),
+                            PatternOverlay::hline(
+                                PatternOverlayKind::Target,
+                                format!("TGT {:.4}", tgt),
+                                tgt,
+                            ),
+                        ];
+
+                        return Some(det);
                     }
                 }
             }
@@ -169,7 +200,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                         });
                         why.append(&mut why_extra);
 
-                        return Some(Detection::from_raw(
+                        let mut det = Detection::from_raw(
                             "Double Bottom",
                             Bias::Bullish,
                             raw,
@@ -177,7 +208,37 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                             Some(format!("Invalidate < {:.4}", inv)),
                             Some(format!("Target ~ {:.4}", tgt)),
                             why,
-                        ));
+                        );
+
+                        let t0 = ts_at(ctx.candles, prev_idx);
+                        let t1 = last.ts_epoch_secs.max(t0 + 1);
+                        det.overlays = vec![
+                            PatternOverlay::zone(
+                                PatternOverlayKind::Guide,
+                                "BOT ZONE".to_string(),
+                                t0,
+                                t1,
+                                lo - tol,
+                                lo + tol,
+                            ),
+                            PatternOverlay::hline(
+                                PatternOverlayKind::Level,
+                                format!("MID {:.4}", mid_high),
+                                mid_high,
+                            ),
+                            PatternOverlay::hline(
+                                PatternOverlayKind::Invalidation,
+                                format!("INV {:.4}", inv),
+                                inv,
+                            ),
+                            PatternOverlay::hline(
+                                PatternOverlayKind::Target,
+                                format!("TGT {:.4}", tgt),
+                                tgt,
+                            ),
+                        ];
+
+                        return Some(det);
                     }
                 }
             }
@@ -228,6 +289,13 @@ fn score_double(ctx: &PatternContext, depth: f64, reaction: f64, sep: f64) -> (f
     });
 
     (raw, why)
+}
+
+fn ts_at(candles: &[Candle], idx: usize) -> u64 {
+    candles
+        .get(idx)
+        .map(|c| c.ts_epoch_secs)
+        .unwrap_or_else(|| candles.last().map(|c| c.ts_epoch_secs).unwrap_or(0))
 }
 
 fn find_two_touches_high(

@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
@@ -40,17 +40,12 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
     let l3 = &lows[lows.len().saturating_sub(3)..];
 
     let (h0i, h0) = h3[0];
-    let (h1i, h1) = h3[1];
+    let (_h1i, h1) = h3[1];
     let (h2i, h2) = h3[2];
 
     let (l0i, l0) = l3[0];
-    let (l1i, l1) = l3[1];
+    let (_l1i, l1) = l3[1];
     let (l2i, l2) = l3[2];
-
-    // Ensure some time ordering sanity (not strictly required but helps stability)
-    if !(h0i < h1i && h1i < h2i && l0i < l1i && l1i < l2i) {
-        // pivots can interleave; still okay. don’t hard fail.
-    }
 
     // Ascending: highs flat-ish, lows rising
     let highs_flat = (h0 - h2).abs() <= tol && (h1 - h2).abs() <= tol;
@@ -74,45 +69,134 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
     let up_break = close >= res + 0.12 * atr;
     let dn_break = close <= sup - 0.12 * atr;
 
+    // Helper: safe epoch time for an index
+    let ts_at = |idx: usize| -> u64 {
+        ctx.candles
+            .get(idx)
+            .map(|c| c.ts_epoch_secs)
+            .unwrap_or(last.ts_epoch_secs)
+    };
+
+    // Shared overlay scaffold: show triangle trendlines + key bands
+    let mut base_overlays: Vec<PatternOverlay> = Vec::new();
+
+    // Trendline segments
+    base_overlays.push(PatternOverlay::segment(
+        PatternOverlayKind::Level,
+        "RES TL",
+        ts_at(h0i),
+        h0,
+        ts_at(h2i),
+        h2,
+    ));
+    base_overlays.push(PatternOverlay::segment(
+        PatternOverlayKind::Level,
+        "SUP TL",
+        ts_at(l0i),
+        l0,
+        ts_at(l2i),
+        l2,
+    ));
+
+    // Bound hlines (easy anchor)
+    base_overlays.push(PatternOverlay::hline(
+        PatternOverlayKind::Level,
+        format!("RES {:.4}", res),
+        res,
+    ));
+    base_overlays.push(PatternOverlay::hline(
+        PatternOverlayKind::Level,
+        format!("SUP {:.4}", sup),
+        sup,
+    ));
+
     // Choose best pattern type
     if highs_flat && lows_rising && up_break {
-        let raw = score_triangle_raw(ctx, /*quality=*/ 1.0, /*break_strength=*/ ((close - res) / atr) as f32);
+        let raw = score_triangle_raw(
+            ctx,
+            /*quality=*/ 1.0,
+            /*break_strength=*/ ((close - res) / atr) as f32,
+        );
         let mut why = Vec::new();
         why.push(WhyPoint {
             short: "AscTri".to_string(),
-            detail: format!("highs flat (tol={:.4}), lows rising; breakout above res={:.4}", tol, res),
+            detail: format!(
+                "highs flat (tol={:.4}), lows rising; breakout above res={:.4}",
+                tol, res
+            ),
             weight: 0.16,
         });
 
-        return Some(Detection::from_raw(
+        let inv = res - 0.70 * atr;
+        let tgt = close + 2.0 * atr;
+
+        let mut overlays = base_overlays.clone();
+        overlays.push(PatternOverlay::hline(
+            PatternOverlayKind::Invalidation,
+            format!("INV {:.4}", inv),
+            inv,
+        ));
+        overlays.push(PatternOverlay::hline(
+            PatternOverlayKind::Target,
+            format!("TGT {:.4}", tgt),
+            tgt,
+        ));
+
+        let mut det = Detection::from_raw(
             "Ascending Triangle",
             Bias::Bullish,
             raw,
             cal,
-            Some(format!("Invalidate < {:.4}", (res - 0.70 * atr))),
-            Some(format!("Target ~ {:.4}", (close + 2.0 * atr))),
+            Some(format!("Invalidate < {:.4}", inv)),
+            Some(format!("Target ~ {:.4}", tgt)),
             why,
-        ));
+        );
+        det.overlays = overlays;
+        return Some(det);
     }
 
     if lows_flat && highs_falling && dn_break {
-        let raw = score_triangle_raw(ctx, /*quality=*/ 1.0, /*break_strength=*/ ((sup - close) / atr) as f32);
+        let raw = score_triangle_raw(
+            ctx,
+            /*quality=*/ 1.0,
+            /*break_strength=*/ ((sup - close) / atr) as f32,
+        );
         let mut why = Vec::new();
         why.push(WhyPoint {
             short: "DescTri".to_string(),
-            detail: format!("lows flat (tol={:.4}), highs falling; breakdown below sup={:.4}", tol, sup),
+            detail: format!(
+                "lows flat (tol={:.4}), highs falling; breakdown below sup={:.4}",
+                tol, sup
+            ),
             weight: 0.16,
         });
 
-        return Some(Detection::from_raw(
+        let inv = sup + 0.70 * atr;
+        let tgt = close - 2.0 * atr;
+
+        let mut overlays = base_overlays.clone();
+        overlays.push(PatternOverlay::hline(
+            PatternOverlayKind::Invalidation,
+            format!("INV {:.4}", inv),
+            inv,
+        ));
+        overlays.push(PatternOverlay::hline(
+            PatternOverlayKind::Target,
+            format!("TGT {:.4}", tgt),
+            tgt,
+        ));
+
+        let mut det = Detection::from_raw(
             "Descending Triangle",
             Bias::Bearish,
             raw,
             cal,
-            Some(format!("Invalidate > {:.4}", (sup + 0.70 * atr))),
-            Some(format!("Target ~ {:.4}", (close - 2.0 * atr))),
+            Some(format!("Invalidate > {:.4}", inv)),
+            Some(format!("Target ~ {:.4}", tgt)),
             why,
-        ));
+        );
+        det.overlays = overlays;
+        return Some(det);
     }
 
     if sym && narrowing && (up_break || dn_break) {
@@ -138,12 +222,32 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
         });
 
         let (inv, tgt) = if up_break {
-            (format!("Invalidate < {:.4}", (res - 0.70 * atr)), format!("Target ~ {:.4}", (close + 2.0 * atr)))
+            (res - 0.70 * atr, close + 2.0 * atr)
         } else {
-            (format!("Invalidate > {:.4}", (sup + 0.70 * atr)), format!("Target ~ {:.4}", (close - 2.0 * atr)))
+            (sup + 0.70 * atr, close - 2.0 * atr)
         };
 
-        return Some(Detection::from_raw("Sym Triangle", bias, raw, cal, Some(inv), Some(tgt), why));
+        let mut overlays = base_overlays.clone();
+        overlays.push(PatternOverlay::hline(
+            PatternOverlayKind::Invalidation,
+            format!("INV {:.4}", inv),
+            inv,
+        ));
+        overlays.push(PatternOverlay::hline(
+            PatternOverlayKind::Target,
+            format!("TGT {:.4}", tgt),
+            tgt,
+        ));
+
+        let (inv_s, tgt_s) = if up_break {
+            (format!("Invalidate < {:.4}", inv), format!("Target ~ {:.4}", tgt))
+        } else {
+            (format!("Invalidate > {:.4}", inv), format!("Target ~ {:.4}", tgt))
+        };
+
+        let mut det = Detection::from_raw("Sym Triangle", bias, raw, cal, Some(inv_s), Some(tgt_s), why);
+        det.overlays = overlays;
+        return Some(det);
     }
 
     None

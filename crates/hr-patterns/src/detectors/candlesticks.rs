@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
@@ -67,15 +67,30 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
                     weight: 0.12,
                 });
 
-                out.push(Detection::from_raw(
+                let inv = rl - 0.35 * atr;
+                let tgt = close + 1.6 * atr;
+                let sig = prev1.low.min(last.low);
+                let t0 = prev1.ts_epoch_secs;
+                let t1 = last.ts_epoch_secs + last.timeframe.secs();
+                let zlo = prev1.low.min(last.low);
+                let zhi = prev1.high.max(last.high);
+
+                let mut det = Detection::from_raw(
                     "Bullish Engulfing",
                     Bias::Bullish,
                     raw,
                     cal,
-                    Some(format!("Invalidate < {:.4}", (rl - 0.35 * atr))),
-                    Some(format!("Target ~ {:.4}", (close + 1.6 * atr))),
+                    Some(format!("Invalidate < {:.4}", inv)),
+                    Some(format!("Target ~ {:.4}", tgt)),
                     why,
-                ));
+                );
+                det.overlays = vec![
+                    PatternOverlay::zone(PatternOverlayKind::Guide, "ENGULF".to_string(), t0, t1, zlo, zhi),
+                    PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                    PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                    PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                ];
+                out.push(det);
             }
         }
 
@@ -103,15 +118,30 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
                     weight: 0.12,
                 });
 
-                out.push(Detection::from_raw(
+                let inv = rh + 0.35 * atr;
+                let tgt = close - 1.6 * atr;
+                let sig = prev1.high.max(last.high);
+                let t0 = prev1.ts_epoch_secs;
+                let t1 = last.ts_epoch_secs + last.timeframe.secs();
+                let zlo = prev1.low.min(last.low);
+                let zhi = prev1.high.max(last.high);
+
+                let mut det = Detection::from_raw(
                     "Bearish Engulfing",
                     Bias::Bearish,
                     raw,
                     cal,
-                    Some(format!("Invalidate > {:.4}", (rh + 0.35 * atr))),
-                    Some(format!("Target ~ {:.4}", (close - 1.6 * atr))),
+                    Some(format!("Invalidate > {:.4}", inv)),
+                    Some(format!("Target ~ {:.4}", tgt)),
                     why,
-                ));
+                );
+                det.overlays = vec![
+                    PatternOverlay::zone(PatternOverlayKind::Guide, "ENGULF".to_string(), t0, t1, zlo, zhi),
+                    PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                    PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                    PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                ];
+                out.push(det);
             }
         }
     }
@@ -130,7 +160,6 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
         if body_frac <= 0.38 && lw_ratio >= 1.8 && uw_ratio <= 0.9 {
             let close_pos = (last.close - last.low) / rng_last;
             if close_pos >= 0.60 {
-                // FIX: only compute wick_s once (no unused variable)
                 let wick_s = score::clamp01(((lw_ratio as f32) - 1.6) / 2.2);
 
                 let loc_s = if near_low { 1.0 } else { 0.75 };
@@ -150,15 +179,30 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
                     weight: 0.10,
                 });
 
-                out.push(Detection::from_raw(
+                let inv = last.low - 0.25 * atr;
+                let tgt = close + 1.4 * atr;
+                let sig = last.low;
+                let t0 = last.ts_epoch_secs;
+                let t1 = last.ts_epoch_secs + last.timeframe.secs();
+                let zlo = last.low;
+                let zhi = last.high;
+
+                let mut det = Detection::from_raw(
                     "Hammer",
                     Bias::Bullish,
                     raw,
                     cal,
-                    Some(format!("Invalidate < {:.4}", (last.low - 0.25 * atr))),
-                    Some(format!("Target ~ {:.4}", (close + 1.4 * atr))),
+                    Some(format!("Invalidate < {:.4}", inv)),
+                    Some(format!("Target ~ {:.4}", tgt)),
                     why,
-                ));
+                );
+                det.overlays = vec![
+                    PatternOverlay::zone(PatternOverlayKind::Guide, "HAMMER".to_string(), t0, t1, zlo, zhi),
+                    PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                    PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                    PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                ];
+                out.push(det);
             }
         }
 
@@ -167,6 +211,7 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
             let close_pos = (last.high - last.close) / rng_last;
             if close_pos >= 0.60 {
                 let wick_s = score::clamp01(((uw_ratio as f32) - 1.6) / 2.2);
+
                 let loc_s = if near_high { 1.0 } else { 0.75 };
                 let raw = weighted01(&[(0.55, wick_s), (0.25, loc_s), (0.20, 1.0 - body_frac as f32)]);
                 let mut why = Vec::new();
@@ -184,15 +229,30 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
                     weight: 0.10,
                 });
 
-                out.push(Detection::from_raw(
+                let inv = last.high + 0.25 * atr;
+                let tgt = close - 1.4 * atr;
+                let sig = last.high;
+                let t0 = last.ts_epoch_secs;
+                let t1 = last.ts_epoch_secs + last.timeframe.secs();
+                let zlo = last.low;
+                let zhi = last.high;
+
+                let mut det = Detection::from_raw(
                     "Shooting Star",
                     Bias::Bearish,
                     raw,
                     cal,
-                    Some(format!("Invalidate > {:.4}", (last.high + 0.25 * atr))),
-                    Some(format!("Target ~ {:.4}", (close - 1.4 * atr))),
+                    Some(format!("Invalidate > {:.4}", inv)),
+                    Some(format!("Target ~ {:.4}", tgt)),
                     why,
-                ));
+                );
+                det.overlays = vec![
+                    PatternOverlay::zone(PatternOverlayKind::Guide, "SHOOT".to_string(), t0, t1, zlo, zhi),
+                    PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                    PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                    PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                ];
+                out.push(det);
             }
         }
     }
@@ -200,164 +260,250 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
     // -----------------------------------------
     // 3) Morning Star / Evening Star (3-candle)
     // -----------------------------------------
-    if n >= 5 {
-        let c0 = ctx.prev(2).unwrap(); // older
-        let c1 = ctx.prev(1).unwrap();
-        let c2 = ctx.last().unwrap();
+    {
+        let cal = Calibration::new(0.36, 0.90, 1.60);
 
-        let cal = Calibration::new(0.36, 0.87, 1.70);
+        if n >= 5 {
+            let c0 = ctx.prev(2).unwrap();
+            let c1 = ctx.prev(1).unwrap();
+            let c2 = last;
 
-        let b0 = PatternContext::body_of(c0);
-        let b1 = PatternContext::body_of(c1);
-        let b2 = PatternContext::body_of(c2);
+            let b0 = PatternContext::body_of(c0);
+            let b1 = PatternContext::body_of(c1);
+            let b2 = PatternContext::body_of(c2);
 
-        let rng0 = PatternContext::range_of(c0).max(1e-12);
-        let rng1 = PatternContext::range_of(c1).max(1e-12);
+            let rng0 = PatternContext::range_of(c0).max(1e-12);
+            let rng1 = PatternContext::range_of(c1).max(1e-12);
 
-        let small_mid = (b1 / rng1) <= 0.35;
-
-        // Morning star: bearish -> small indecision -> bullish close above midpoint of first body
-        if PatternContext::is_bear(c0) && small_mid && PatternContext::is_bull(c2) {
+            let small_mid = (b1 / rng1) <= 0.35;
             let mid0 = (c0.open + c0.close) * 0.5;
-            let closes_above = c2.close >= mid0;
-            let step_down = c1.low <= c0.close - 0.10 * atr;
-            if closes_above && step_down {
-                let raw = weighted01(&[
-                    (0.45, score::clamp01(((b2 / atr) as f32) / 1.4)),
-                    (0.25, if near_low { 1.0 } else { 0.75 }),
-                    (0.30, score::clamp01((b0 / rng0) as f32)),
-                ]);
 
-                let mut why = Vec::new();
-                why.push(WhyPoint {
-                    short: "3-Bar".to_string(),
-                    detail: format!(
-                        "morning star: mid small={}, close>=mid0={}, step_down={}",
-                        small_mid, closes_above, step_down
-                    ),
-                    weight: 0.18,
-                });
+            // Morning Star
+            if PatternContext::is_bear(c0) && small_mid && PatternContext::is_bull(c2) {
+                let closes_above = c2.close >= mid0;
+                let step_down = c1.low <= c0.close - 0.10 * atr;
 
-                out.push(Detection::from_raw(
-                    "Morning Star",
-                    Bias::Bullish,
-                    raw,
-                    cal,
-                    Some(format!("Invalidate < {:.4}", (rl - 0.35 * atr))),
-                    Some(format!("Target ~ {:.4}", (c2.close + 1.8 * atr))),
-                    why,
-                ));
+                if closes_above && step_down {
+                    let size_s = score::clamp01(((b2 / atr) as f32) / 1.4);
+                    let loc_s = if near_low { 1.0 } else { 0.75 };
+                    let structure_s = score::clamp01(((b0 / rng0) as f32).min(1.0));
+
+                    let raw = weighted01(&[(0.45, structure_s), (0.35, size_s), (0.20, loc_s)]);
+                    let mut why = Vec::new();
+                    why.push(WhyPoint {
+                        short: "3-Bar".to_string(),
+                        detail: format!(
+                            "morning star: mid small={}, close>=mid0={} step_down={}",
+                            small_mid, closes_above, step_down
+                        ),
+                        weight: 0.16,
+                    });
+
+                    let inv = rl - 0.35 * atr;
+                    let tgt = c2.close + 1.8 * atr;
+                    let sig = mid0;
+                    let t0 = c0.ts_epoch_secs;
+                    let t1 = c2.ts_epoch_secs + c2.timeframe.secs();
+                    let zlo = c0.low.min(c1.low).min(c2.low);
+                    let zhi = c0.high.max(c1.high).max(c2.high);
+
+                    let mut det = Detection::from_raw(
+                        "Morning Star",
+                        Bias::Bullish,
+                        raw,
+                        cal,
+                        Some(format!("Invalidate < {:.4}", inv)),
+                        Some(format!("Target ~ {:.4}", tgt)),
+                        why,
+                    );
+                    det.overlays = vec![
+                        PatternOverlay::zone(PatternOverlayKind::Guide, "MSTAR".to_string(), t0, t1, zlo, zhi),
+                        PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                        PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                        PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                    ];
+                    out.push(det);
+                }
             }
-        }
 
-        // Evening star: bullish -> small -> bearish close below midpoint of first body
-        if PatternContext::is_bull(c0) && small_mid && PatternContext::is_bear(c2) {
-            let mid0 = (c0.open + c0.close) * 0.5;
-            let closes_below = c2.close <= mid0;
-            let step_up = c1.high >= c0.close + 0.10 * atr;
-            if closes_below && step_up {
-                let raw = weighted01(&[
-                    (0.45, score::clamp01(((b2 / atr) as f32) / 1.4)),
-                    (0.25, if near_high { 1.0 } else { 0.75 }),
-                    (0.30, score::clamp01((b0 / rng0) as f32)),
-                ]);
+            // Evening Star
+            if PatternContext::is_bull(c0) && small_mid && PatternContext::is_bear(c2) {
+                let closes_below = c2.close <= mid0;
+                let step_up = c1.high >= c0.close + 0.10 * atr;
 
-                let mut why = Vec::new();
-                why.push(WhyPoint {
-                    short: "3-Bar".to_string(),
-                    detail: format!(
-                        "evening star: mid small={}, close<=mid0={}, step_up={}",
-                        small_mid, closes_below, step_up
-                    ),
-                    weight: 0.18,
-                });
+                if closes_below && step_up {
+                    let size_s = score::clamp01(((b2 / atr) as f32) / 1.4);
+                    let loc_s = if near_high { 1.0 } else { 0.75 };
+                    let structure_s = score::clamp01(((b0 / rng0) as f32).min(1.0));
 
-                out.push(Detection::from_raw(
-                    "Evening Star",
-                    Bias::Bearish,
-                    raw,
-                    cal,
-                    Some(format!("Invalidate > {:.4}", (rh + 0.35 * atr))),
-                    Some(format!("Target ~ {:.4}", (c2.close - 1.8 * atr))),
-                    why,
-                ));
+                    let raw = weighted01(&[(0.45, structure_s), (0.35, size_s), (0.20, loc_s)]);
+                    let mut why = Vec::new();
+                    why.push(WhyPoint {
+                        short: "3-Bar".to_string(),
+                        detail: format!(
+                            "evening star: mid small={}, close<=mid0={} step_up={}",
+                            small_mid, closes_below, step_up
+                        ),
+                        weight: 0.16,
+                    });
+
+                    let inv = rh + 0.35 * atr;
+                    let tgt = c2.close - 1.8 * atr;
+                    let sig = mid0;
+                    let t0 = c0.ts_epoch_secs;
+                    let t1 = c2.ts_epoch_secs + c2.timeframe.secs();
+                    let zlo = c0.low.min(c1.low).min(c2.low);
+                    let zhi = c0.high.max(c1.high).max(c2.high);
+
+                    let mut det = Detection::from_raw(
+                        "Evening Star",
+                        Bias::Bearish,
+                        raw,
+                        cal,
+                        Some(format!("Invalidate > {:.4}", inv)),
+                        Some(format!("Target ~ {:.4}", tgt)),
+                        why,
+                    );
+                    det.overlays = vec![
+                        PatternOverlay::zone(PatternOverlayKind::Guide, "ESTAR".to_string(), t0, t1, zlo, zhi),
+                        PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                        PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                        PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                    ];
+                    out.push(det);
+                }
             }
         }
     }
 
     // -----------------------------------------
-    // 4) Three Soldiers / Three Black Crows
+    // 4) Three White Soldiers / Three Black Crows
     // -----------------------------------------
-    if n >= 4 {
-        let a = ctx.prev(2).unwrap();
-        let b = ctx.prev(1).unwrap();
-        let c = ctx.last().unwrap();
+    {
+        let cal = Calibration::new(0.34, 0.86, 1.75);
 
-        let cal = Calibration::new(0.36, 0.86, 1.80);
+        if n >= 4 {
+            let a = ctx.prev(2).unwrap();
+            let b = ctx.prev(1).unwrap();
+            let c = last;
 
-        // Three white soldiers: 3 bullish closes stepping up
-        if PatternContext::is_bull(a) && PatternContext::is_bull(b) && PatternContext::is_bull(c) {
-            let step = b.close > a.close && c.close > b.close;
-            let bodies_ok = PatternContext::body_of(a) > 0.25 * atr
-                && PatternContext::body_of(b) > 0.25 * atr
-                && PatternContext::body_of(c) > 0.25 * atr;
+            let bull = PatternContext::is_bull(a) && PatternContext::is_bull(b) && PatternContext::is_bull(c);
+            let bear = PatternContext::is_bear(a) && PatternContext::is_bear(b) && PatternContext::is_bear(c);
 
-            if step && bodies_ok {
-                let raw = weighted01(&[
-                    (0.50, 1.0),
-                    (0.25, if ctx.slope() > 0.0 { 1.0 } else { 0.7 }),
-                    (0.25, if near_low { 0.9 } else { 0.7 }),
-                ]);
+            if bull {
+                let b_a = PatternContext::body_of(a);
+                let b_b = PatternContext::body_of(b);
+                let b_c = PatternContext::body_of(c);
+                let avg_body = (b_a + b_b + b_c) / 3.0;
 
-                let mut why = Vec::new();
-                why.push(WhyPoint {
-                    short: "3-Up".to_string(),
-                    detail: "three bullish candles with rising closes".to_string(),
-                    weight: 0.16,
-                });
+                let w_a = PatternContext::upper_wick_of(a);
+                let w_b = PatternContext::upper_wick_of(b);
+                let w_c = PatternContext::upper_wick_of(c);
 
-                out.push(Detection::from_raw(
-                    "Three White Soldiers",
-                    Bias::Bullish,
-                    raw,
-                    cal,
-                    Some(format!("Invalidate < {:.4}", (rl - 0.30 * atr))),
-                    Some(format!("Target ~ {:.4}", (c.close + 2.0 * atr))),
-                    why,
-                ));
+                let closes_up = b.close > a.close && c.close > b.close;
+                let bodies_ok = avg_body >= 0.35 * atr;
+                let wicks_ok = (w_a + w_b + w_c) <= 0.9 * atr;
+
+                if closes_up && bodies_ok && wicks_ok {
+                    let body_s = score::clamp01(((avg_body / atr) as f32) / 1.0);
+                    let loc_s = if near_low { 1.0 } else { 0.75 };
+
+                    let raw = weighted01(&[(0.60, body_s), (0.25, 1.0), (0.15, loc_s)]);
+                    let mut why = Vec::new();
+                    why.push(WhyPoint {
+                        short: "Run".to_string(),
+                        detail: format!(
+                            "3 soldiers: closes_up={} avg_body/atr={:.2} wicks_sum/atr={:.2}",
+                            closes_up,
+                            avg_body / atr,
+                            (w_a + w_b + w_c) / atr
+                        ),
+                        weight: 0.16,
+                    });
+
+                    let inv = rl - 0.30 * atr;
+                    let tgt = c.close + 2.0 * atr;
+                    let sig = a.low.min(b.low).min(c.low);
+                    let t0 = a.ts_epoch_secs;
+                    let t1 = c.ts_epoch_secs + c.timeframe.secs();
+                    let zlo = a.low.min(b.low).min(c.low);
+                    let zhi = a.high.max(b.high).max(c.high);
+
+                    let mut det = Detection::from_raw(
+                        "Three White Soldiers",
+                        Bias::Bullish,
+                        raw,
+                        cal,
+                        Some(format!("Invalidate < {:.4}", inv)),
+                        Some(format!("Target ~ {:.4}", tgt)),
+                        why,
+                    );
+                    det.overlays = vec![
+                        PatternOverlay::zone(PatternOverlayKind::Guide, "3WS".to_string(), t0, t1, zlo, zhi),
+                        PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                        PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                        PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                    ];
+                    out.push(det);
+                }
             }
-        }
 
-        // Three black crows: 3 bearish closes stepping down
-        if PatternContext::is_bear(a) && PatternContext::is_bear(b) && PatternContext::is_bear(c) {
-            let step = b.close < a.close && c.close < b.close;
-            let bodies_ok = PatternContext::body_of(a) > 0.25 * atr
-                && PatternContext::body_of(b) > 0.25 * atr
-                && PatternContext::body_of(c) > 0.25 * atr;
+            if bear {
+                let b_a = PatternContext::body_of(a);
+                let b_b = PatternContext::body_of(b);
+                let b_c = PatternContext::body_of(c);
+                let avg_body = (b_a + b_b + b_c) / 3.0;
 
-            if step && bodies_ok {
-                let raw = weighted01(&[
-                    (0.50, 1.0),
-                    (0.25, if ctx.slope() < 0.0 { 1.0 } else { 0.7 }),
-                    (0.25, if near_high { 0.9 } else { 0.7 }),
-                ]);
+                let w_a = PatternContext::lower_wick_of(a);
+                let w_b = PatternContext::lower_wick_of(b);
+                let w_c = PatternContext::lower_wick_of(c);
 
-                let mut why = Vec::new();
-                why.push(WhyPoint {
-                    short: "3-Down".to_string(),
-                    detail: "three bearish candles with falling closes".to_string(),
-                    weight: 0.16,
-                });
+                let closes_dn = b.close < a.close && c.close < b.close;
+                let bodies_ok = avg_body >= 0.35 * atr;
+                let wicks_ok = (w_a + w_b + w_c) <= 0.9 * atr;
 
-                out.push(Detection::from_raw(
-                    "Three Black Crows",
-                    Bias::Bearish,
-                    raw,
-                    cal,
-                    Some(format!("Invalidate > {:.4}", (rh + 0.30 * atr))),
-                    Some(format!("Target ~ {:.4}", (c.close - 2.0 * atr))),
-                    why,
-                ));
+                if closes_dn && bodies_ok && wicks_ok {
+                    let body_s = score::clamp01(((avg_body / atr) as f32) / 1.0);
+                    let loc_s = if near_high { 1.0 } else { 0.75 };
+
+                    let raw = weighted01(&[(0.60, body_s), (0.25, 1.0), (0.15, loc_s)]);
+                    let mut why = Vec::new();
+                    why.push(WhyPoint {
+                        short: "Run".to_string(),
+                        detail: format!(
+                            "3 crows: closes_dn={} avg_body/atr={:.2} wicks_sum/atr={:.2}",
+                            closes_dn,
+                            avg_body / atr,
+                            (w_a + w_b + w_c) / atr
+                        ),
+                        weight: 0.16,
+                    });
+
+                    let inv = rh + 0.30 * atr;
+                    let tgt = c.close - 2.0 * atr;
+                    let sig = a.high.max(b.high).max(c.high);
+                    let t0 = a.ts_epoch_secs;
+                    let t1 = c.ts_epoch_secs + c.timeframe.secs();
+                    let zlo = a.low.min(b.low).min(c.low);
+                    let zhi = a.high.max(b.high).max(c.high);
+
+                    let mut det = Detection::from_raw(
+                        "Three Black Crows",
+                        Bias::Bearish,
+                        raw,
+                        cal,
+                        Some(format!("Invalidate > {:.4}", inv)),
+                        Some(format!("Target ~ {:.4}", tgt)),
+                        why,
+                    );
+                    det.overlays = vec![
+                        PatternOverlay::zone(PatternOverlayKind::Guide, "3BC".to_string(), t0, t1, zlo, zhi),
+                        PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                        PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                        PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                    ];
+                    out.push(det);
+                }
             }
         }
     }
@@ -380,16 +526,33 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
                 weight: 0.14,
             });
 
-            out.push(Detection::from_raw(
+            let inv = rl - 0.25 * atr;
+            let tgt = close + 1.2 * atr;
+            let sig = last.low;
+            let t0 = last.ts_epoch_secs;
+            let t1 = last.ts_epoch_secs + last.timeframe.secs();
+            let zlo = last.low;
+            let zhi = last.high;
+
+            let mut det = Detection::from_raw(
                 "Doji Reversal",
                 Bias::Bullish,
                 raw,
                 cal,
-                Some(format!("Invalidate < {:.4}", (rl - 0.25 * atr))),
-                Some(format!("Target ~ {:.4}", (close + 1.2 * atr))),
+                Some(format!("Invalidate < {:.4}", inv)),
+                Some(format!("Target ~ {:.4}", tgt)),
                 why,
-            ));
-        } else if is_doji && near_high {
+            );
+            det.overlays = vec![
+                PatternOverlay::zone(PatternOverlayKind::Guide, "DOJI".to_string(), t0, t1, zlo, zhi),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+            ];
+            out.push(det);
+        }
+
+        if is_doji && near_high {
             let raw = weighted01(&[(0.60, 1.0 - body_frac as f32), (0.40, 1.0)]);
             let mut why = Vec::new();
             why.push(WhyPoint {
@@ -398,15 +561,30 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
                 weight: 0.14,
             });
 
-            out.push(Detection::from_raw(
+            let inv = rh + 0.25 * atr;
+            let tgt = close - 1.2 * atr;
+            let sig = last.high;
+            let t0 = last.ts_epoch_secs;
+            let t1 = last.ts_epoch_secs + last.timeframe.secs();
+            let zlo = last.low;
+            let zhi = last.high;
+
+            let mut det = Detection::from_raw(
                 "Doji Reversal",
                 Bias::Bearish,
                 raw,
                 cal,
-                Some(format!("Invalidate > {:.4}", (rh + 0.25 * atr))),
-                Some(format!("Target ~ {:.4}", (close - 1.2 * atr))),
+                Some(format!("Invalidate > {:.4}", inv)),
+                Some(format!("Target ~ {:.4}", tgt)),
                 why,
-            ));
+            );
+            det.overlays = vec![
+                PatternOverlay::zone(PatternOverlayKind::Guide, "DOJI".to_string(), t0, t1, zlo, zhi),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig), sig),
+                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+            ];
+            out.push(det);
         }
     }
 
@@ -414,8 +592,6 @@ pub fn detect_all(ctx: &PatternContext) -> Vec<Detection> {
 }
 
 /// Convenience: return the single best candlestick detection (if any).
-/// This is useful when you want "one label" behavior, but the registry normally
-/// prefers `detect_all()` so candlestick patterns can compete fairly.
 pub fn detect(ctx: &PatternContext) -> Option<Detection> {
     let mut best: Option<Detection> = None;
     for d in detect_all(ctx) {

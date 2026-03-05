@@ -1,5 +1,8 @@
+// crates/hr-gui/src/tabs/overview.rs
+
 use crate::model::UiModel;
 use eframe::egui;
+use hr_core::PatternOverlayKind;
 
 pub fn overview_panel(ui: &mut egui::Ui, m: &UiModel) {
     ui.heading("What the bot sees");
@@ -55,6 +58,28 @@ pub fn overview_panel(ui: &mut egui::Ui, m: &UiModel) {
             if let Some(t) = &d.target_hint {
                 ui.label(t);
             }
+
+            // Structured overlay quick-read (new contract)
+            let mut lvl = 0usize;
+            let mut guide = 0usize;
+            let mut inv = 0usize;
+            let mut tgt = 0usize;
+            for o in &d.overlays {
+                match o.kind() {
+                    PatternOverlayKind::Level => lvl += 1,
+                    PatternOverlayKind::Guide => guide += 1,
+                    PatternOverlayKind::Invalidation => inv += 1,
+                    PatternOverlayKind::Target => tgt += 1,
+                }
+            }
+            ui.label(format!(
+                "Structured overlays: {} (L:{} G:{} INV:{} TGT:{})",
+                d.overlays.len(),
+                lvl,
+                guide,
+                inv,
+                tgt
+            ));
 
             ui.separator();
             for p in &d.why {

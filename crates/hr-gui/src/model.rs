@@ -37,6 +37,8 @@ pub struct UiModel {
     pub symbol_status: BTreeMap<String, SymbolStatus>,
 
     pub pattern_detail: Option<PatternTop>,
+    /// Latest PatternTop per symbol (used for watchlist indicators + instant UI on selection)
+    pub pattern_detail_by_symbol: BTreeMap<String, PatternTop>,
 
     pub position: Option<PositionStatus>,
     pub intent: Option<IntentStatus>,
@@ -48,6 +50,16 @@ pub struct UiModel {
     pub filters: UiFilters,
     pub logs: VecDeque<LogEntry>,
     pub logs_cap: usize,
+
+    // -------------------------
+    // Chart overlay filters (Pattern Audit Mode)
+    // -------------------------
+    pub chart_show_level: bool,
+    pub chart_show_guide: bool,
+    pub chart_show_target: bool,
+    pub chart_show_invalidation: bool,
+    /// If false, we do NOT parse numeric hints/why-trace for overlays when structured overlays are absent.
+    pub chart_show_fallback: bool,
 
     // -------------------------
     // Chart data (journal-driven)
@@ -95,6 +107,7 @@ impl UiModel {
             symbol_status: BTreeMap::new(),
 
             pattern_detail: None,
+            pattern_detail_by_symbol: BTreeMap::new(),
 
             position: None,
             intent: None,
@@ -106,6 +119,13 @@ impl UiModel {
             filters: UiFilters::new(),
             logs: VecDeque::new(),
             logs_cap: 500,
+
+            // Pattern Audit Mode defaults: show everything, keep fallback enabled for older journals
+            chart_show_level: true,
+            chart_show_guide: true,
+            chart_show_target: true,
+            chart_show_invalidation: true,
+            chart_show_fallback: true,
 
             replay_path,
             replay_candles_loaded: false,
@@ -126,8 +146,12 @@ impl UiModel {
         if self.selected_symbol == sym {
             return;
         }
-        self.selected_symbol = sym;
-        self.pattern_detail = None;
+
+        self.selected_symbol = sym.clone();
+
+        // Instant UI: show cached PatternTop for this symbol (if we have one)
+        self.pattern_detail = self.pattern_detail_by_symbol.get(&sym).cloned();
+
         self.position = None;
         self.intent = None;
         self.action = None;
@@ -226,6 +250,10 @@ impl UiModel {
                 self.symbol_status.insert(s.symbol.clone(), s);
             }
             EngineEvent::PatternDetail { symbol, detail } => {
+                // Cache per-symbol detail for watchlist [OL] and instant selection UI
+                self.pattern_detail_by_symbol
+                    .insert(symbol.clone(), detail.clone());
+
                 if symbol == self.selected_symbol {
                     self.pattern_detail = Some(detail);
                 }

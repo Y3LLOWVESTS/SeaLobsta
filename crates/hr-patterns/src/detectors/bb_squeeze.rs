@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
@@ -67,12 +67,13 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
         (0.05, 1.0),
     ]);
 
-    let (name, bias, inv, tgt) = if up_break {
+    let (name, bias, inv_p, tgt_p, sig_p) = if up_break {
         (
             "BB Squeeze Breakout",
             Bias::Bullish,
             bb_mid - 0.75 * atr,
             close + 2.00 * atr,
+            bb_up,
         )
     } else {
         (
@@ -80,6 +81,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             Bias::Bearish,
             bb_mid + 0.75 * atr,
             close - 2.00 * atr,
+            bb_lo,
         )
     };
 
@@ -103,7 +105,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
         weight: 0.08,
     });
 
-    Some(Detection::from_raw(
+    let mut det = Detection::from_raw(
         name,
         bias,
         raw,
@@ -111,9 +113,32 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
         Some(format!(
             "Invalidate {} {:.4}",
             if up_break { "<" } else { ">" },
-            inv
+            inv_p
         )),
-        Some(format!("Target ~ {:.4}", tgt)),
+        Some(format!("Target ~ {:.4}", tgt_p)),
         why,
-    ))
+    );
+
+    // Overlays:
+    // - BB lines as GUIDE
+    // - a squeeze window zone over recent bars (tight bands band)
+    // - SIG line at the band boundary we broke
+    // - INV/TGT lines
+    let win = 30usize.min(n);
+    let t0 = ctx.candles[n - win].ts_epoch_secs;
+    let t1 = last.ts_epoch_secs + last.timeframe.secs();
+    let zlo = bb_lo.min(bb_up);
+    let zhi = bb_lo.max(bb_up);
+
+    det.overlays = vec![
+        PatternOverlay::hline(PatternOverlayKind::Guide, format!("BB_UP {:.4}", bb_up), bb_up),
+        PatternOverlay::hline(PatternOverlayKind::Guide, format!("BB_MID {:.4}", bb_mid), bb_mid),
+        PatternOverlay::hline(PatternOverlayKind::Guide, format!("BB_LO {:.4}", bb_lo), bb_lo),
+        PatternOverlay::zone(PatternOverlayKind::Guide, "SQUEEZE".to_string(), t0, t1, zlo, zhi),
+        PatternOverlay::hline(PatternOverlayKind::Level, format!("SIG {:.4}", sig_p), sig_p),
+        PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv_p), inv_p),
+        PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt_p), tgt_p),
+    ];
+
+    Some(det)
 }

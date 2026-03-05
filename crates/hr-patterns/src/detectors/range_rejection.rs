@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
@@ -47,6 +47,11 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
     // reclaim: close back inside the range
     let pierce = 0.15 * atr;
     let reclaim = 0.05 * atr;
+
+    // Overlay time window: last ~60 bars (or all we have)
+    let start_idx = n.saturating_sub(60);
+    let t0 = ctx.candles[start_idx].ts_epoch_secs;
+    let t1 = last.ts_epoch_secs.max(t0 + 1);
 
     // --- Bearish: rejected at resistance (liquidity grab above res then close back inside)
     {
@@ -99,7 +104,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             // Calibration: range rejection is useful but can be noisy → conservative.
             let cal = Calibration::new(0.43, 0.90, 1.7);
 
-            return Some(Detection::from_raw(
+            let mut det = Detection::from_raw(
                 "Range Rejection High",
                 Bias::Bearish,
                 raw,
@@ -107,7 +112,25 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 Some(format!("Invalidate > {:.4}", inv)),
                 Some(format!("Target ~ {:.4}", tgt)),
                 why,
-            ));
+            );
+
+            // Structured overlays
+            det.overlays = vec![
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("RES {:.4}", res), res),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("SUP {:.4}", sup), sup),
+                PatternOverlay::zone(
+                    PatternOverlayKind::Guide,
+                    "REJECT ZONE".to_string(),
+                    t0,
+                    t1,
+                    res - reclaim,
+                    res + pierce,
+                ),
+                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+            ];
+
+            return Some(det);
         }
     }
 
@@ -159,7 +182,7 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
             let cal = Calibration::new(0.43, 0.90, 1.7);
 
-            return Some(Detection::from_raw(
+            let mut det = Detection::from_raw(
                 "Range Rejection Low",
                 Bias::Bullish,
                 raw,
@@ -167,7 +190,24 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 Some(format!("Invalidate < {:.4}", inv)),
                 Some(format!("Target ~ {:.4}", tgt)),
                 why,
-            ));
+            );
+
+            det.overlays = vec![
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("RES {:.4}", res), res),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("SUP {:.4}", sup), sup),
+                PatternOverlay::zone(
+                    PatternOverlayKind::Guide,
+                    "REJECT ZONE".to_string(),
+                    t0,
+                    t1,
+                    sup - pierce,
+                    sup + reclaim,
+                ),
+                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+            ];
+
+            return Some(det);
         }
     }
 

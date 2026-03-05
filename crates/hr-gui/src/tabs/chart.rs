@@ -43,6 +43,49 @@ pub fn patterns_panel(ui: &mut egui::Ui, m: &mut UiModel) {
         ui.strong(if replay { "REPLAY journal" } else { "live events" });
     });
 
+    ui.add_space(6.0);
+
+    // -----------------------
+    // Pattern Audit Mode toggles (chart overlay filters)
+    // -----------------------
+    ui.group(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Overlays:");
+
+            ui.checkbox(&mut m.chart_show_level, "Level");
+            ui.checkbox(&mut m.chart_show_guide, "Guide");
+            ui.checkbox(&mut m.chart_show_target, "Target");
+            ui.checkbox(&mut m.chart_show_invalidation, "Invalidation");
+
+            ui.separator();
+            ui.checkbox(&mut m.chart_show_fallback, "Fallback (parse hints/why)");
+
+            ui.separator();
+
+            if ui.button("All").clicked() {
+                m.chart_show_level = true;
+                m.chart_show_guide = true;
+                m.chart_show_target = true;
+                m.chart_show_invalidation = true;
+                m.chart_show_fallback = true;
+            }
+            if ui.button("None").clicked() {
+                m.chart_show_level = false;
+                m.chart_show_guide = false;
+                m.chart_show_target = false;
+                m.chart_show_invalidation = false;
+                // keep fallback as-is; it only matters when overlays are absent
+            }
+            if ui.button("Only structured").clicked() {
+                m.chart_show_level = true;
+                m.chart_show_guide = true;
+                m.chart_show_target = true;
+                m.chart_show_invalidation = true;
+                m.chart_show_fallback = false;
+            }
+        });
+    });
+
     ui.add_space(8.0);
 
     // Candles from replay journal (best-effort)
@@ -73,14 +116,23 @@ pub fn patterns_panel(ui: &mut egui::Ui, m: &mut UiModel) {
 
     let pat_for_plot = pat.clone();
 
+    // Snapshot filter so we don't borrow m inside the plot closure.
+    let ov_filter = pattern_annot::OverlayFilter {
+        show_level: m.chart_show_level,
+        show_guide: m.chart_show_guide,
+        show_target: m.chart_show_target,
+        show_invalidation: m.chart_show_invalidation,
+        show_fallback: m.chart_show_fallback,
+    };
+
     ui.group(|ui| {
         candle_plot::plot(ui, &candles, candle_plot::PlotOpts::default(), |p| {
             // Standard overlay
             p.line("EMA20", &ema20);
 
-            // NEW: pattern overlays (target/invalidation + key levels parsed from why-trace)
+            // Pattern overlays (prefer structured overlays; optional fallback parsing)
             if let Some(pd) = pat_for_plot.as_ref() {
-                pattern_annot::add(p, &candles, pd);
+                pattern_annot::add(p, &candles, pd, ov_filter);
             }
 
             // Mark fills

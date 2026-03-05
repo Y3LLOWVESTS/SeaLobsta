@@ -2,15 +2,10 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
-/// Inside Bar breakout detector:
-/// - prev1 candle is an "inside bar" inside prev2 range
-/// - last candle breaks above/below the "mother bar" (prev2) boundary
-///
-/// Conservative: requires the breakout candle (last) to CLOSE beyond boundary by ATR pad.
 pub fn detect(ctx: &PatternContext) -> Option<Detection> {
     let n = ctx.candles.len();
     if n < 6 {
@@ -22,53 +17,75 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
         return None;
     }
 
+    // Pattern uses last 3 candles: mother bar, inside bar, breakout/breakdown
+    let mom = ctx.prev(2)?;
+    let ib = ctx.prev(1)?;
     let last = ctx.prev(0)?;
-    let ib = ctx.prev(1)?;     // inside bar
-    let mom = ctx.prev(2)?;    // mother bar
+    let close = last.close;
 
-    // Classic inside bar condition (w/ tiny tolerance)
-    let tol = 0.02 * atr;
-    let inside = (ib.high <= mom.high + tol) && (ib.low >= mom.low - tol);
-    if !inside {
+    let cal = Calibration::new(0.44, 0.90, 1.85);
+
+    // Inside-bar definition with a little ATR pad (avoid micro-equality false hits)
+    let pad = 0.06 * atr;
+    let ib_inside =
+        ib.low > mom.low + pad && ib.high < mom.high - pad && (mom.high - mom.low) > 0.35 * atr;
+
+    if !ib_inside {
         return None;
     }
 
-    // Require breakout close
-    let pad = 0.12 * atr;
-    let up_break = last.close >= mom.high + pad;
-    let dn_break = last.close <= mom.low - pad;
+    // Breakout thresholds
+    let up_break = close >= mom.high + 0.12 * atr;
+    let dn_break = close <= mom.low - 0.12 * atr;
 
-    if !(up_break || dn_break) {
+    if !up_break && !dn_break {
         return None;
     }
 
-    let cal = Calibration::new(0.44, 0.90, 1.8);
+    // Direction sanity: don't take an "up" breakout in a hard down slope, etc.
+    let slope = ctx.slope();
+    let dir_ok = if up_break { slope >= -0.002 } else { slope <= 0.002 };
 
-    let mom_range_atr = ((mom.high - mom.low).abs() / atr).max(1e-9) as f32;
-    let tight_s = score::clamp01(1.0 / (1.0 + 0.75 * mom_range_atr)); // tighter mother bar is better
+    // Score components
+    let mom_range = (mom.high - mom.low).abs().max(1e-9);
+    let range_atr = (mom_range / atr) as f32;
+
+    // Prefer mother bars that aren't absurdly huge (too noisy), but not tiny either.
+    let range_pen = score::clamp01(1.0 - (range_atr / 6.0));
+    let dir_s = if dir_ok { 1.0 } else { 0.65 };
 
     let break_strength = if up_break {
-        ((last.close - mom.high) / atr) as f32
+        ((close - mom.high) / atr) as f32
     } else {
-        ((mom.low - last.close) / atr) as f32
+        ((mom.low - close) / atr) as f32
     };
-    let break_s = score::clamp01(break_strength / 1.0);
+    let break_s = score::clamp01(break_strength / 1.4);
 
-    let raw = weighted01(&[(0.45, tight_s), (0.55, break_s)]);
+    let raw = weighted01(&[(0.50, break_s * dir_s), (0.30, 1.0), (0.20, range_pen)]);
 
-    let (name, bias, inv, tgt) = if up_break {
+    let (name, bias) = if up_break {
+        ("Inside Bar Breakout", Bias::Bullish)
+    } else {
+        ("Inside Bar Breakdown", Bias::Bearish)
+    };
+
+    let (inv, tgt, inv_s, tgt_s) = if up_break {
+        let inv = mom.low - 0.60 * atr;
+        let tgt = close + 1.75 * atr;
         (
-            "Inside Bar Breakout",
-            Bias::Bullish,
-            mom.low - 0.60 * atr,
-            last.close + 1.50 * atr,
+            inv,
+            tgt,
+            format!("Invalidate < {:.4}", inv),
+            format!("Target ~ {:.4}", tgt),
         )
     } else {
+        let inv = mom.high + 0.60 * atr;
+        let tgt = close - 1.75 * atr;
         (
-            "Inside Bar Breakdown",
-            Bias::Bearish,
-            mom.high + 0.60 * atr,
-            last.close - 1.50 * atr,
+            inv,
+            tgt,
+            format!("Invalidate > {:.4}", inv),
+            format!("Target ~ {:.4}", tgt),
         )
     };
 
@@ -76,31 +93,43 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
     why.push(WhyPoint {
         short: "Inside".to_string(),
         detail: format!(
-            "inside bar: ib[H {:.4} L {:.4}] within mom[H {:.4} L {:.4}] tol={:.4}",
-            ib.high, ib.low, mom.high, mom.low, tol
+            "IB inside MOM (pad {:.3}): mom[{:.4},{:.4}] ib[{:.4},{:.4}]",
+            pad, mom.low, mom.high, ib.low, ib.high
         ),
-        weight: 0.16,
+        weight: 0.18,
     });
     why.push(WhyPoint {
         short: "Break".to_string(),
         detail: format!(
-            "break_strength_atr={:.2} mom_range_atr={:.2}",
-            break_strength, mom_range_atr
+            "break_s={:.2} dir_ok={} slope={:.6} range_atr={:.2}",
+            break_s, dir_ok, slope, range_atr
         ),
-        weight: 0.12,
+        weight: 0.14,
     });
 
-    Some(Detection::from_raw(
-        name,
-        bias,
-        raw,
-        cal,
-        Some(format!("Invalidate {}", if up_break {
-            format!("< {:.4}", inv)
-        } else {
-            format!("> {:.4}", inv)
-        })),
-        Some(format!("Target ~ {:.4}", tgt)),
-        why,
-    ))
+    let mut det = Detection::from_raw(name, bias, raw, cal, Some(inv_s), Some(tgt_s), why);
+
+    // Structured overlays (contract-first)
+    let t0 = mom.ts_epoch_secs;
+    let t1 = last.ts_epoch_secs + last.timeframe.secs();
+    let zlo = mom.low.min(mom.high);
+    let zhi = mom.low.max(mom.high);
+
+    det.overlays = vec![
+        PatternOverlay::zone(PatternOverlayKind::Guide, "MOTHER".to_string(), t0, t1, zlo, zhi),
+        PatternOverlay::hline(
+            PatternOverlayKind::Level,
+            format!("MOM_H {:.4}", mom.high),
+            mom.high,
+        ),
+        PatternOverlay::hline(
+            PatternOverlayKind::Level,
+            format!("MOM_L {:.4}", mom.low),
+            mom.low,
+        ),
+        PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+        PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+    ];
+
+    Some(det)
 }

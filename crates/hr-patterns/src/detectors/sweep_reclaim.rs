@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
@@ -38,6 +38,9 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
     let sweep_pad = 0.10 * atr;
     let reclaim_pad = 0.05 * atr;
 
+    let t0 = last.ts_epoch_secs;
+    let t1 = last.ts_epoch_secs + last.timeframe.secs();
+
     // --- Bullish sweep/reclaim ---
     {
         let swept = last.low <= sup - sweep_pad;
@@ -51,38 +54,27 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             let wick_s = score::clamp01(wick_depth_atr / 1.25);
             let reclaim_s = score::clamp01(reclaim_atr / 0.75);
 
-            // Mild preference: not already ripping upward (sweep patterns often appear after down/flat)
-            let slope = ctx.fs.ema_slope_norm as f32;
-            let slope_pen = score::clamp01((slope / 0.0015).max(0.0)); // penalize strong up
+            let raw = weighted01(&[(0.55, wick_s), (0.45, reclaim_s)]);
 
-            let raw = weighted01(&[
-                (0.45, wick_s),
-                (0.45, reclaim_s),
-                (0.10, 1.0 - 0.60 * slope_pen),
-            ]);
-
-            let inv = sup - 0.60 * atr;
-            let tgt = close + 1.50 * atr;
+            let inv = sup - 0.75 * atr;
+            let tgt = close + 2.0 * atr;
 
             let mut why = Vec::new();
             why.push(WhyPoint {
                 short: "Sweep".to_string(),
                 detail: format!(
-                    "Bull sweep: low {:.4} < sup {:.4} (pad {:.4}); close {:.4} > sup+pad",
-                    last.low, sup, sweep_pad, close
+                    "Bull: swept below sup={:.4} by {:.2} ATR; reclaim {:.2} ATR",
+                    sup, wick_depth_atr, reclaim_atr
                 ),
                 weight: 0.18,
             });
             why.push(WhyPoint {
-                short: "Strength".to_string(),
-                detail: format!(
-                    "wick_depth_atr={:.2} reclaim_atr={:.2} slope={:.6}",
-                    wick_depth_atr, reclaim_atr, slope
-                ),
-                weight: 0.12,
+                short: "Levels".to_string(),
+                detail: format!("sup={:.4} res={:.4}", sup, res),
+                weight: 0.10,
             });
 
-            return Some(Detection::from_raw(
+            let mut det = Detection::from_raw(
                 "Sweep Reclaim",
                 Bias::Bullish,
                 raw,
@@ -90,7 +82,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 Some(format!("Invalidate < {:.4}", inv)),
                 Some(format!("Target ~ {:.4}", tgt)),
                 why,
-            ));
+            );
+
+            let zlo = last.low.min(sup);
+            let zhi = last.low.max(sup);
+
+            det.overlays = vec![
+                PatternOverlay::zone(PatternOverlayKind::Guide, "SWEEP".to_string(), t0, t1, zlo, zhi),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("SUP {:.4}", sup), sup),
+                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+            ];
+
+            return Some(det);
         }
     }
 
@@ -106,38 +110,27 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             let wick_s = score::clamp01(wick_depth_atr / 1.25);
             let reject_s = score::clamp01(reject_atr / 0.75);
 
-            // Mild preference: not already dumping hard (often after up/flat)
-            let slope = ctx.fs.ema_slope_norm as f32;
-            let slope_pen = score::clamp01(((-slope) / 0.0015).max(0.0)); // penalize strong down
+            let raw = weighted01(&[(0.55, wick_s), (0.45, reject_s)]);
 
-            let raw = weighted01(&[
-                (0.45, wick_s),
-                (0.45, reject_s),
-                (0.10, 1.0 - 0.60 * slope_pen),
-            ]);
-
-            let inv = res + 0.60 * atr;
-            let tgt = close - 1.50 * atr;
+            let inv = res + 0.75 * atr;
+            let tgt = close - 2.0 * atr;
 
             let mut why = Vec::new();
             why.push(WhyPoint {
                 short: "Sweep".to_string(),
                 detail: format!(
-                    "Bear sweep: high {:.4} > res {:.4} (pad {:.4}); close {:.4} < res-pad",
-                    last.high, res, sweep_pad, close
+                    "Bear: swept above res={:.4} by {:.2} ATR; reject {:.2} ATR",
+                    res, wick_depth_atr, reject_atr
                 ),
                 weight: 0.18,
             });
             why.push(WhyPoint {
-                short: "Strength".to_string(),
-                detail: format!(
-                    "wick_depth_atr={:.2} reject_atr={:.2} slope={:.6}",
-                    wick_depth_atr, reject_atr, slope
-                ),
-                weight: 0.12,
+                short: "Levels".to_string(),
+                detail: format!("sup={:.4} res={:.4}", sup, res),
+                weight: 0.10,
             });
 
-            return Some(Detection::from_raw(
+            let mut det = Detection::from_raw(
                 "Sweep Reject",
                 Bias::Bearish,
                 raw,
@@ -145,7 +138,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 Some(format!("Invalidate > {:.4}", inv)),
                 Some(format!("Target ~ {:.4}", tgt)),
                 why,
-            ));
+            );
+
+            let zlo = res.min(last.high);
+            let zhi = res.max(last.high);
+
+            det.overlays = vec![
+                PatternOverlay::zone(PatternOverlayKind::Guide, "SWEEP".to_string(), t0, t1, zlo, zhi),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("RES {:.4}", res), res),
+                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
+                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+            ];
+
+            return Some(det);
         }
     }
 

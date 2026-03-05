@@ -1,3 +1,5 @@
+// crates/hr-gui/src/widgets/controls.rs
+
 use crate::model::UiModel;
 use eframe::egui;
 use hr_bus::{Bus, EngineCommand};
@@ -125,11 +127,21 @@ pub fn symbol_picker(ui: &mut egui::Ui, bus: &Bus, m: &mut UiModel) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         for sym in &m.symbols {
             let s = m.symbol_status.get(sym);
+
+            // Watchlist indicator: [OL] means this symbol's latest PatternTop includes structured overlays.
+            let has_ol = m
+                .pattern_detail_by_symbol
+                .get(sym)
+                .map(|d| !d.overlays.is_empty())
+                .unwrap_or(false);
+            let ol_tag = if has_ol { " [OL]" } else { "" };
+
             let label = if let Some(st) = s {
                 format!(
-                    "{} | {} | {} | {:.2} ({})",
+                    "{} | {}{} | {} | {:.2} ({})",
                     sym,
                     st.top_pattern,
+                    ol_tag,
                     st.regime.label(),
                     st.confidence,
                     st.timeframe.label()

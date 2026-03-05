@@ -2,7 +2,7 @@
 
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
-use hr_core::{Bias, WhyPoint};
+use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
 
 use super::Detection;
 
@@ -67,9 +67,24 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
     let cal = Calibration::new(0.44, 0.90, 1.85);
 
+    // Anchor times for overlay segments
+    let t_h1 = ctx.candles.get(h1i)?.ts_epoch_secs;
+    let t_h2 = ctx.candles.get(h2i)?.ts_epoch_secs;
+    let t_l1 = ctx.candles.get(l1i)?.ts_epoch_secs;
+    let t_l2 = ctx.candles.get(l2i)?.ts_epoch_secs;
+    let t0 = t_h1.min(t_l1);
+    let t1 = last.ts_epoch_secs + last.timeframe.secs();
+
+    let z_lo = sup.min(res);
+    let z_hi = sup.max(res);
+
     if rising_wedge && dn_break {
         let break_strength = ((sup - close) / atr) as f32;
         let raw = score_wedge_raw(ctx, range, break_strength);
+
+        let inv_p = sup + 0.75 * atr;
+        let tgt_p = close - 2.0 * atr;
+
         let mut why = Vec::new();
         why.push(WhyPoint {
             short: "Wedge".to_string(),
@@ -79,21 +94,43 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             ),
             weight: 0.16,
         });
+        why.push(WhyPoint {
+            short: "Levels".to_string(),
+            detail: format!("sup={:.4} res={:.4}", sup, res),
+            weight: 0.10,
+        });
 
-        return Some(Detection::from_raw(
+        let mut det = Detection::from_raw(
             "Rising Wedge",
             Bias::Bearish,
             raw,
             cal,
-            Some(format!("Invalidate > {:.4}", sup + 0.75 * atr)),
-            Some(format!("Target ~ {:.4}", close - 2.0 * atr)),
+            Some(format!("Invalidate > {:.4}", inv_p)),
+            Some(format!("Target ~ {:.4}", tgt_p)),
             why,
-        ));
+        );
+
+        det.overlays = vec![
+            // NOTE: wedge boundaries are structural => Level (so they show with Level toggle)
+            PatternOverlay::segment(PatternOverlayKind::Level, "WEDGE_UP".to_string(), t_h1, h1, t_h2, h2),
+            PatternOverlay::segment(PatternOverlayKind::Level, "WEDGE_LO".to_string(), t_l1, l1, t_l2, l2),
+            PatternOverlay::zone(PatternOverlayKind::Guide, "WEDGE".to_string(), t0, t1, z_lo, z_hi),
+            PatternOverlay::hline(PatternOverlayKind::Level, format!("RES {:.4}", res), res),
+            PatternOverlay::hline(PatternOverlayKind::Level, format!("SUP {:.4}", sup), sup),
+            PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv_p), inv_p),
+            PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt_p), tgt_p),
+        ];
+
+        return Some(det);
     }
 
     if falling_wedge && up_break {
         let break_strength = ((close - res) / atr) as f32;
         let raw = score_wedge_raw(ctx, range, break_strength);
+
+        let inv_p = res - 0.75 * atr;
+        let tgt_p = close + 2.0 * atr;
+
         let mut why = Vec::new();
         why.push(WhyPoint {
             short: "Wedge".to_string(),
@@ -103,16 +140,34 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             ),
             weight: 0.16,
         });
+        why.push(WhyPoint {
+            short: "Levels".to_string(),
+            detail: format!("sup={:.4} res={:.4}", sup, res),
+            weight: 0.10,
+        });
 
-        return Some(Detection::from_raw(
+        let mut det = Detection::from_raw(
             "Falling Wedge",
             Bias::Bullish,
             raw,
             cal,
-            Some(format!("Invalidate < {:.4}", res - 0.75 * atr)),
-            Some(format!("Target ~ {:.4}", close + 2.0 * atr)),
+            Some(format!("Invalidate < {:.4}", inv_p)),
+            Some(format!("Target ~ {:.4}", tgt_p)),
             why,
-        ));
+        );
+
+        det.overlays = vec![
+            // NOTE: wedge boundaries are structural => Level (so they show with Level toggle)
+            PatternOverlay::segment(PatternOverlayKind::Level, "WEDGE_UP".to_string(), t_h1, h1, t_h2, h2),
+            PatternOverlay::segment(PatternOverlayKind::Level, "WEDGE_LO".to_string(), t_l1, l1, t_l2, l2),
+            PatternOverlay::zone(PatternOverlayKind::Guide, "WEDGE".to_string(), t0, t1, z_lo, z_hi),
+            PatternOverlay::hline(PatternOverlayKind::Level, format!("RES {:.4}", res), res),
+            PatternOverlay::hline(PatternOverlayKind::Level, format!("SUP {:.4}", sup), sup),
+            PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv_p), inv_p),
+            PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt_p), tgt_p),
+        ];
+
+        return Some(det);
     }
 
     None
