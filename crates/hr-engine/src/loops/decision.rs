@@ -53,6 +53,13 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
             continue;
         }
 
+        // Early no-stacking gate:
+        // do not even generate a new intent while an order is still working.
+        // This reduces intent->risk/exec reject churn and makes A/B runs cleaner.
+        if state.has_open_orders(&sym) {
+            continue;
+        }
+
         let qty = *state.pos_qty.get(&sym).unwrap_or(&0.0);
 
         // Need pattern context (borrow, don't clone)
@@ -81,7 +88,7 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
             StrategyIntentKind::ExitLong => ("exit", IntentKind::ExitLong),
         };
 
-        // NEW: min-hold gate (only blocks exits while position is open)
+        // Min-hold gate (only blocks exits while position is open)
         if pending_kind == IntentKind::ExitLong && qty > 1e-9 && cfg.min_hold_secs > 0 {
             let now = state.now_epoch_secs();
             let entry_ts = *state.last_entry_epoch_secs.get(&sym).unwrap_or(&0);

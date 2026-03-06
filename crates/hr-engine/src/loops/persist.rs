@@ -4,7 +4,15 @@ use crate::state::EngineState;
 use hr_bus::EngineEvent;
 use hr_core::*;
 use hr_store::schema::JournalRecord;
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
+use tokio::sync::broadcast;
+
+thread_local! {
+    /// Minimal event tap used only by the persist loop so we can journal a filtered
+    /// subset of Log events without changing EngineState / Bus wiring yet.
+    static EVENT_TAP: RefCell<Option<broadcast::Receiver<EngineEvent>>> = RefCell::new(None);
+}
 
 fn sig_debug<T: std::fmt::Debug>(v: &T) -> u64 {
     // Avoid requiring Hash on hr_core structs by hashing their Debug representation.
@@ -15,9 +23,61 @@ fn sig_debug<T: std::fmt::Debug>(v: &T) -> u64 {
     h.finish()
 }
 
+fn should_persist_log(le: &LogEntry) -> bool {
+    let msg = le.message.as_str();
+
+    // Keep this intentionally small and operator-useful:
+    // - cooldown accounting for report.rs
+    // - reject classification breadcrumbs
+    // - min-hold blocks (useful during eval tuning)
+    msg.starts_with("Cooldown set:")
+        || msg.starts_with("Risk rejected:")
+        || msg.starts_with("Exec rejected:")
+        || msg.starts_with("Exit blocked by min_hold:")
+}
+
+fn drain_selected_logs(j: &mut hr_store::JsonlJournal, bus: &hr_bus::Bus) -> bool {
+    let mut wrote_any = false;
+
+    EVENT_TAP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+
+        if slot.is_none() {
+            *slot = Some(bus.subscribe_events());
+        }
+
+        let Some(rx) = slot.as_mut() else {
+            return;
+        };
+
+        loop {
+            match rx.try_recv() {
+                Ok(EngineEvent::Log(le)) => {
+                    if should_persist_log(&le) {
+                        let _ = j.append(&JournalRecord::Event(EngineEvent::Log(le)));
+                        wrote_any = true;
+                    }
+                }
+                Ok(_) => {
+                    // Drain everything so the tap stays current, but only persist selected logs.
+                }
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    // Best effort: keep draining to re-sync with the head.
+                    continue;
+                }
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+    });
+
+    wrote_any
+}
+
 /// Persist loop:
 /// - If HOODRUNNER_JOURNAL is set, write JSONL records:
 ///   - ALL new base candles since last persist (lossless)
+///   - selected Log events needed for offline report diagnostics
 ///   - periodic snapshots (intent/action/fills/orders/pattern/status/config)
 ///
 /// Snapshot cadence:
@@ -54,6 +114,10 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
         }
     }
 
+    // 1b) Persist selected log events every tick so cooldown/reject diagnostics
+    // are truthful even when snapshot cadence is sparse.
+    let wrote_logs = drain_selected_logs(j, bus);
+
     // Snapshot cadence knob
     let every_tick = std::env::var("HOODRUNNER_SNAPSHOT_EVERY_TICK")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
@@ -61,6 +125,9 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
 
     let do_snapshot = if every_tick { true } else { state.tick % 10 == 0 };
     if !do_snapshot {
+        if wrote_logs {
+            let _ = j.flush();
+        }
         return;
     }
 
@@ -69,7 +136,7 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
         state.bot.clone(),
     )));
 
-    // NEW: config snapshot (dirty gated)
+    // Config snapshot (dirty gated)
     let cfg_sig = sig_debug(&state.decision_cfg);
     if cfg_sig != state.last_persisted_decision_cfg_sig {
         let _ = j.append(&JournalRecord::Event(EngineEvent::DecisionConfig(

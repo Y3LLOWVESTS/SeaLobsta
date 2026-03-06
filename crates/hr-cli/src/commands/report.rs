@@ -17,8 +17,8 @@ struct FillLite {
 
 #[derive(Debug, Clone)]
 struct PlanLite {
-    qty: f64,                    // planned qty (from ExecPlanned)
-    qty_src: Option<String>,     // override / legacy / none
+    qty: f64,                // planned qty (from ExecPlanned)
+    qty_src: Option<String>, // override / legacy / none
 }
 
 #[derive(Debug, Default, Clone)]
@@ -103,7 +103,14 @@ impl Pos {
     }
 
     /// Returns realized pnl for this sell slice.
-    fn on_sell(&mut self, epoch: u64, order_id: u64, qty: f64, price: f64, plan_qty: Option<f64>) -> f64 {
+    fn on_sell(
+        &mut self,
+        epoch: u64,
+        order_id: u64,
+        qty: f64,
+        price: f64,
+        plan_qty: Option<f64>,
+    ) -> f64 {
         if qty <= 1e-12 {
             return 0.0;
         }
@@ -200,8 +207,123 @@ struct SymStats {
     realized: f64,
 }
 
+#[derive(Debug, Default, Clone)]
+struct RejectDiag {
+    total_actions: u64,
+    total_risk_logs: u64,
+    total_exec_logs: u64,
+
+    open_order_exists: u64,
+    no_stacking: u64,
+
+    by_symbol: BTreeMap<String, u64>,
+    by_symbol_open_order_exists: BTreeMap<String, u64>,
+    by_symbol_risk: BTreeMap<String, u64>,
+    by_symbol_exec: BTreeMap<String, u64>,
+
+    // "why" histogram (from Action.detail, stripped)
+    reasons: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct CooldownDiag {
+    set_events: u64,
+    scheduled_secs_total: u64,
+
+    // key = "post-exit" | "risk reject" | "exec reject" | "other"
+    scheduled_by_kind_secs: BTreeMap<String, u64>,
+    set_by_symbol: BTreeMap<String, u64>,
+
+    // intervals per symbol: (start,end)
+    intervals: BTreeMap<String, Vec<(u64, u64)>>,
+
+    // computed later
+    merged_symbol_secs_total: u64,
+    merged_by_symbol_secs: BTreeMap<String, u64>,
+}
+
+fn note_span(lo: &mut Option<u64>, hi: &mut Option<u64>, t: u64) {
+    *lo = Some(match lo {
+        Some(x) => (*x).min(t),
+        None => t,
+    });
+    *hi = Some(match hi {
+        Some(x) => (*x).max(t),
+        None => t,
+    });
+}
+
+fn strip_reject_prefix(s: &str) -> String {
+    let t = s.trim();
+    let t = t.strip_prefix("reject:").unwrap_or(t).trim();
+    // keep it small-ish for grouping
+    t.to_string()
+}
+
+fn parse_cooldown_set(msg: &str) -> Option<(u64, String)> {
+    // Expected:
+    //   "Cooldown set: BTC-USD 8s (post-exit)"
+    //   "Cooldown set: BTC-USD 2s (risk reject)"
+    //   "Cooldown set: BTC-USD 2s (exec reject)"
+    if !msg.starts_with("Cooldown set:") {
+        return None;
+    }
+
+    let kind = if msg.contains("(post-exit)") {
+        "post-exit"
+    } else if msg.contains("(risk reject)") {
+        "risk reject"
+    } else if msg.contains("(exec reject)") {
+        "exec reject"
+    } else {
+        "other"
+    }
+    .to_string();
+
+    // Parse the first token shaped like "Ns"
+    for tok in msg.split_whitespace() {
+        if let Some(n) = tok.strip_suffix('s') {
+            if let Ok(v) = n.parse::<u64>() {
+                return Some((v, kind));
+            }
+        }
+    }
+    None
+}
+
+fn merge_intervals(mut v: Vec<(u64, u64)>) -> (u64, Vec<(u64, u64)>) {
+    if v.is_empty() {
+        return (0, Vec::new());
+    }
+    v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    let mut cur = v[0];
+
+    for (s, e) in v.into_iter().skip(1) {
+        if s <= cur.1 {
+            // overlap/adjacent: extend
+            cur.1 = cur.1.max(e);
+        } else {
+            merged.push(cur);
+            cur = (s, e);
+        }
+    }
+    merged.push(cur);
+
+    let mut total = 0u64;
+    for (s, e) in merged.iter() {
+        total = total.saturating_add(e.saturating_sub(*s));
+    }
+    (total, merged)
+}
+
 pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
     let it = hr_store::read_jsonl(&input)?;
+
+    // overall run span (best-effort)
+    let mut span_lo: Option<u64> = None;
+    let mut span_hi: Option<u64> = None;
 
     // last close per symbol for unrealized
     let mut last_close: BTreeMap<String, f64> = BTreeMap::new();
@@ -214,15 +336,21 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
     // durable per-order plan map (keyed by (symbol, order_id))
     let mut plans: BTreeMap<(String, u64), PlanLite> = BTreeMap::new();
 
+    // NEW: reject + cooldown diagnostics
+    let mut rej = RejectDiag::default();
+    let mut cd = CooldownDiag::default();
+
     // Stream read
     for r in it {
         match r {
             JournalRecord::Candle(c) => {
                 last_close.insert(c.symbol.clone(), c.close);
                 last_candle_ts.insert(c.symbol.clone(), c.ts_epoch_secs);
+                note_span(&mut span_lo, &mut span_hi, c.ts_epoch_secs);
             }
             JournalRecord::Event(ev) => match ev {
                 EngineEvent::ExecPlanned { symbol, plan } => {
+                    note_span(&mut span_lo, &mut span_hi, plan.epoch_secs);
                     plans.insert(
                         (symbol, plan.order_id),
                         PlanLite {
@@ -233,6 +361,7 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
                 }
                 EngineEvent::FillsSnapshot { symbol, fills: snap } => {
                     for f in snap {
+                        note_span(&mut span_lo, &mut span_hi, f.epoch_secs);
                         let key = fill_key(&symbol, f.id, f.epoch_secs);
                         if seen_fills.insert(key) {
                             fills.push(FillLite {
@@ -244,6 +373,58 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
                                 qty: f.qty,
                                 price: f.price,
                             });
+                        }
+                    }
+                }
+                EngineEvent::Action(a) => {
+                    // Rejects are ActionStatus { action:"reject", detail:"reject: ..."}
+                    // This is the cleanest joinable truth surface for “rejection count”.
+                    if a.action == "reject" {
+                        rej.total_actions += 1;
+                        *rej.by_symbol.entry(a.symbol.clone()).or_insert(0) += 1;
+
+                        if a.detail.contains("open order exists") {
+                            rej.open_order_exists += 1;
+                            *rej.by_symbol_open_order_exists
+                                .entry(a.symbol.clone())
+                                .or_insert(0) += 1;
+                        }
+                        if a.detail.contains("no stacking") {
+                            rej.no_stacking += 1;
+                        }
+
+                        let why = strip_reject_prefix(&a.detail);
+                        *rej.reasons.entry(why).or_insert(0) += 1;
+                    }
+                }
+                EngineEvent::Log(le) => {
+                    note_span(&mut span_lo, &mut span_hi, le.epoch_secs);
+
+                    if le.message.starts_with("Risk rejected:") {
+                        rej.total_risk_logs += 1;
+                        if let Some(sym) = le.symbol.as_ref() {
+                            *rej.by_symbol_risk.entry(sym.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    if le.message.starts_with("Exec rejected:") {
+                        rej.total_exec_logs += 1;
+                        if let Some(sym) = le.symbol.as_ref() {
+                            *rej.by_symbol_exec.entry(sym.clone()).or_insert(0) += 1;
+                        }
+                    }
+
+                    if let Some(sym) = le.symbol.as_ref() {
+                        if let Some((secs, kind)) = parse_cooldown_set(&le.message) {
+                            cd.set_events += 1;
+                            cd.scheduled_secs_total = cd.scheduled_secs_total.saturating_add(secs);
+                            *cd.scheduled_by_kind_secs.entry(kind).or_insert(0) += secs;
+                            *cd.set_by_symbol.entry(sym.clone()).or_insert(0) += 1;
+
+                            let end = le.epoch_secs.saturating_add(secs);
+                            cd.intervals
+                                .entry(sym.clone())
+                                .or_default()
+                                .push((le.epoch_secs, end));
                         }
                     }
                 }
@@ -346,6 +527,21 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
         }
     }
 
+    // Merge cooldown intervals (symbol-seconds in cooldown)
+    {
+        let mut total_merged = 0u64;
+        let mut by_sym: BTreeMap<String, u64> = BTreeMap::new();
+        for (sym, ivs) in cd.intervals.clone().into_iter() {
+            let (secs, _merged) = merge_intervals(ivs);
+            total_merged = total_merged.saturating_add(secs);
+            if secs > 0 {
+                by_sym.insert(sym, secs);
+            }
+        }
+        cd.merged_symbol_secs_total = total_merged;
+        cd.merged_by_symbol_secs = by_sym;
+    }
+
     // metrics
     let n_trades = trades.len() as u64;
     let wins = trades.iter().filter(|t| t.pnl > 0.0).count() as u64;
@@ -363,7 +559,11 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
             s += t.pnl;
             n += 1;
         }
-        if n > 0 { s / (n as f64) } else { 0.0 }
+        if n > 0 {
+            s / (n as f64)
+        } else {
+            0.0
+        }
     };
 
     let avg_loss = {
@@ -373,7 +573,11 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
             s += t.pnl;
             n += 1;
         }
-        if n > 0 { s / (n as f64) } else { 0.0 }
+        if n > 0 {
+            s / (n as f64)
+        } else {
+            0.0
+        }
     };
 
     let profit_factor = if gross_loss > 1e-12 {
@@ -406,6 +610,11 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
         }
     }
 
+    let run_span_secs = match (span_lo, span_hi) {
+        (Some(a), Some(b)) if b >= a => b - a,
+        _ => 0,
+    };
+
     println!("{}", input);
     println!("unique_fills={}", fills.len());
     println!("trades_closed={}", n_trades);
@@ -426,6 +635,16 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
         max_drawdown
     );
 
+    // NEW: compareability headline
+    println!(
+        "rejects_total={} risk_rejects={} exec_rejects={} open_order_exists={} no_stacking={}",
+        rej.total_actions, rej.total_risk_logs, rej.total_exec_logs, rej.open_order_exists, rej.no_stacking
+    );
+    println!(
+        "cooldown_set_events={} cooldown_scheduled_secs={} cooldown_merged_symbol_secs={} run_span_secs={}",
+        cd.set_events, cd.scheduled_secs_total, cd.merged_symbol_secs_total, run_span_secs
+    );
+
     if !sym_stats.is_empty() {
         println!();
         println!("PER-SYMBOL");
@@ -437,6 +656,53 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
                 0.0
             };
             println!("  {} {} {:.1}% {:.4}", sym, st.trades, wr, st.realized);
+        }
+    }
+
+    if !rej.by_symbol.is_empty() || !cd.merged_by_symbol_secs.is_empty() {
+        println!();
+        println!("REJECTS+COOLDOWNS (per symbol)");
+        println!("  symbol rejects open_order_exists risk_rejects exec_rejects cooldown_secs");
+        let mut syms: BTreeSet<String> = BTreeSet::new();
+        for k in rej.by_symbol.keys() {
+            syms.insert(k.clone());
+        }
+        for k in cd.merged_by_symbol_secs.keys() {
+            syms.insert(k.clone());
+        }
+
+        for sym in syms {
+            let r = rej.by_symbol.get(&sym).copied().unwrap_or(0);
+            let roe = rej
+                .by_symbol_open_order_exists
+                .get(&sym)
+                .copied()
+                .unwrap_or(0);
+            let rr = rej.by_symbol_risk.get(&sym).copied().unwrap_or(0);
+            let er = rej.by_symbol_exec.get(&sym).copied().unwrap_or(0);
+            let cs = cd.merged_by_symbol_secs.get(&sym).copied().unwrap_or(0);
+            println!("  {} {} {} {} {} {}", sym, r, roe, rr, er, cs);
+        }
+    }
+
+    if !cd.scheduled_by_kind_secs.is_empty() {
+        println!();
+        println!("COOLDOWN BREAKDOWN (scheduled secs by kind)");
+        let mut keys: Vec<_> = cd.scheduled_by_kind_secs.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            let v = cd.scheduled_by_kind_secs.get(&k).copied().unwrap_or(0);
+            println!("  {}={}", k, v);
+        }
+    }
+
+    if !rej.reasons.is_empty() {
+        println!();
+        println!("TOP REJECT REASONS");
+        let mut v: Vec<(String, u64)> = rej.reasons.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (i, (why, n)) in v.into_iter().take(12).enumerate() {
+            println!("  {:>2}. {} (n={})", i + 1, why, n);
         }
     }
 

@@ -155,6 +155,58 @@ fn env_f32(k: &str) -> Option<f32> {
     std::env::var(k).ok().and_then(|s| s.trim().parse::<f32>().ok())
 }
 
+fn strip_reject_prefix(s: &str) -> String {
+    let t = s.trim();
+    let t = t.strip_prefix("reject:").unwrap_or(t).trim();
+    t.to_string()
+}
+
+fn parse_cooldown_set(msg: &str) -> Option<(u64, String)> {
+    if !msg.starts_with("Cooldown set:") {
+        return None;
+    }
+
+    let kind = if msg.contains("(post-exit)") {
+        "post-exit"
+    } else if msg.contains("(risk reject)") {
+        "risk reject"
+    } else if msg.contains("(exec reject)") {
+        "exec reject"
+    } else {
+        "other"
+    }
+    .to_string();
+
+    for tok in msg.split_whitespace() {
+        if let Some(n) = tok.strip_suffix('s') {
+            if let Ok(v) = n.parse::<u64>() {
+                return Some((v, kind));
+            }
+        }
+    }
+    None
+}
+
+fn merge_intervals(mut v: Vec<(u64, u64)>) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut total = 0u64;
+
+    let mut cur = v[0];
+    for (s, e) in v.into_iter().skip(1) {
+        if s <= cur.1 {
+            cur.1 = cur.1.max(e);
+        } else {
+            total = total.saturating_add(cur.1.saturating_sub(cur.0));
+            cur = (s, e);
+        }
+    }
+    total = total.saturating_add(cur.1.saturating_sub(cur.0));
+    total
+}
+
 pub fn summary(input: String) -> anyhow::Result<()> {
     let it = hr_store::read_jsonl(&input)?;
 
@@ -186,10 +238,23 @@ pub fn summary(input: String) -> anyhow::Result<()> {
     // capture last seen decision config from journal (so operator tuning shows up in summary)
     let mut last_cfg: Option<DecisionCfgSnap> = None;
 
-    // NEW: Exec planned diagnostics (qty_src breakdown)
+    // Exec planned diagnostics (qty_src breakdown)
     let mut exec_plans_total: u64 = 0;
     let mut exec_plans_by_symbol: BTreeMap<String, u64> = BTreeMap::new();
     let mut exec_qty_src_by_symbol: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+
+    // NEW: Reject diagnostics (ActionStatus)
+    let mut reject_actions_total: u64 = 0;
+    let mut reject_actions_open_order_exists: u64 = 0;
+    let mut reject_actions_no_stacking: u64 = 0;
+    let mut reject_actions_by_symbol: BTreeMap<String, u64> = BTreeMap::new();
+    let mut reject_reasons: BTreeMap<String, u64> = BTreeMap::new();
+
+    // NEW: Cooldown diagnostics (LogEntry "Cooldown set: ...")
+    let mut cooldown_set_events: u64 = 0;
+    let mut cooldown_scheduled_secs: u64 = 0;
+    let mut cooldown_scheduled_by_kind_secs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut cooldown_intervals_by_symbol: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
 
     for r in it {
         records += 1;
@@ -240,6 +305,39 @@ pub fn summary(input: String) -> anyhow::Result<()> {
                             .or_insert(0) += 1;
                     }
 
+                    EngineEvent::Action(a) => {
+                        if a.action == "reject" {
+                            reject_actions_total += 1;
+                            *reject_actions_by_symbol.entry(a.symbol.clone()).or_insert(0) += 1;
+
+                            if a.detail.contains("open order exists") {
+                                reject_actions_open_order_exists += 1;
+                            }
+                            if a.detail.contains("no stacking") {
+                                reject_actions_no_stacking += 1;
+                            }
+
+                            let why = strip_reject_prefix(&a.detail);
+                            *reject_reasons.entry(why).or_insert(0) += 1;
+                        }
+                    }
+
+                    EngineEvent::Log(le) => {
+                        if let (Some(sym), Some((secs, kind))) =
+                            (le.symbol.clone(), parse_cooldown_set(&le.message))
+                        {
+                            cooldown_set_events += 1;
+                            cooldown_scheduled_secs = cooldown_scheduled_secs.saturating_add(secs);
+                            *cooldown_scheduled_by_kind_secs.entry(kind).or_insert(0) += secs;
+
+                            let end = le.epoch_secs.saturating_add(secs);
+                            cooldown_intervals_by_symbol
+                                .entry(sym)
+                                .or_default()
+                                .push((le.epoch_secs, end));
+                        }
+                    }
+
                     EngineEvent::FillsSnapshot { symbol, fills } => {
                         for f in fills {
                             let key = fill_key(&symbol, f.id, f.epoch_secs);
@@ -270,6 +368,12 @@ pub fn summary(input: String) -> anyhow::Result<()> {
                 }
             }
         }
+    }
+
+    let mut cooldown_merged_symbol_secs_total: u64 = 0;
+    for (_sym, ivs) in cooldown_intervals_by_symbol.iter() {
+        cooldown_merged_symbol_secs_total =
+            cooldown_merged_symbol_secs_total.saturating_add(merge_intervals(ivs.clone()));
     }
 
     println!("{}", input);
@@ -361,6 +465,40 @@ pub fn summary(input: String) -> anyhow::Result<()> {
                     println!("      qty_src.{}={}", k, v);
                 }
             }
+        }
+    }
+    println!();
+
+    println!("REJECTS+COOLDOWNS (quick)");
+    println!(
+        "  reject_actions_total={} open_order_exists={} no_stacking={}",
+        reject_actions_total, reject_actions_open_order_exists, reject_actions_no_stacking
+    );
+    if !reject_actions_by_symbol.is_empty() {
+        println!("  reject_actions_by_symbol:");
+        for (sym, n) in reject_actions_by_symbol.iter() {
+            println!("    {}={}", sym, n);
+        }
+    }
+    if !reject_reasons.is_empty() {
+        let mut v: Vec<(String, u64)> = reject_reasons.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        println!("  top_reject_reasons:");
+        for (i, (why, n)) in v.into_iter().take(8).enumerate() {
+            println!("    {:>2}. {} (n={})", i + 1, why, n);
+        }
+    }
+    println!(
+        "  cooldown_set_events={} cooldown_scheduled_secs={} cooldown_merged_symbol_secs={}",
+        cooldown_set_events, cooldown_scheduled_secs, cooldown_merged_symbol_secs_total
+    );
+    if !cooldown_scheduled_by_kind_secs.is_empty() {
+        let mut keys: Vec<_> = cooldown_scheduled_by_kind_secs.keys().cloned().collect();
+        keys.sort();
+        println!("  cooldown_scheduled_by_kind_secs:");
+        for k in keys {
+            let v = cooldown_scheduled_by_kind_secs.get(&k).copied().unwrap_or(0);
+            println!("    {}={}", k, v);
         }
     }
     println!();

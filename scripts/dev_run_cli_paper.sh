@@ -54,12 +54,19 @@ while [[ $# -gt 0 ]]; do
       MAX_TICKS="${2:-$MAX_TICKS}"
       shift 2
       ;;
+    --snapshot-every-tick)
+      SNAPSHOT_EVERY_TICK="${2:-$SNAPSHOT_EVERY_TICK}"
+      shift 2
+      ;;
     *)
       echo "Unknown arg: $1"
       exit 2
       ;;
   esac
 done
+
+# Keep the engine-side env knob in sync for both synthetic and replay-driven runs.
+export HOODRUNNER_SNAPSHOT_EVERY_TICK="$SNAPSHOT_EVERY_TICK"
 
 if [[ -n "$INPUT" ]]; then
   # Replay-driven paper (uses candle-driven engine).

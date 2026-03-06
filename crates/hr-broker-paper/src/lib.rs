@@ -1,13 +1,16 @@
-// crates/hr-broker-paper/src/lib.rs
-
 //! Paper broker: uses the existing SIM fill model.
 //! This is the seam that later allows Robinhood/Solana adapters without rewriting the engine.
 
-use hr_broker::{Broker, BrokerError, BrokerOrderRequest, BrokerOrderResponse, BrokerResult, SimOpenOrder};
+use hr_broker::{
+    Broker, BrokerError, BrokerOrderRequest, BrokerOrderResponse, BrokerResult, SimOpenOrder,
+};
 use hr_bus::EngineEvent;
 use hr_core::*;
 use rand::{rngs::StdRng, Rng};
 use std::collections::{BTreeMap, VecDeque};
+
+const QTY_EPS: f64 = 1e-9;
+const DUST_MIN_NOTIONAL: f64 = 1.0;
 
 /// The PaperBroker itself stores only “configuration-ish” things.
 /// All state (orders/fills/positions/accounting) lives in the engine and is passed in via `PaperCtx`.
@@ -91,10 +94,11 @@ impl PaperBroker {
             updated_epoch_secs: now,
         };
 
-        // SIM delay model (kept identical to your previous exec.rs)
-        let mut fill_in_ticks: u8 = ctx.rng.gen_range(4..=12);
-        if ctx.rng.gen_bool(0.18) {
-            fill_in_ticks = ctx.rng.gen_range(18..=30);
+        // Slightly faster SIM delay model to reduce open-order backlog while still
+        // keeping non-instant fills and occasional longer waits.
+        let mut fill_in_ticks: u8 = ctx.rng.gen_range(2..=8);
+        if ctx.rng.gen_bool(0.12) {
+            fill_in_ticks = ctx.rng.gen_range(10..=18);
         }
 
         let entry = SimOpenOrder { view, fill_in_ticks };
@@ -113,7 +117,9 @@ impl PaperBroker {
         bus: &hr_bus::Bus,
     ) -> bool {
         let now = ctx.now_epoch_secs;
-        let Some(oo) = ctx.open_orders.get_mut(sym) else { return false };
+        let Some(oo) = ctx.open_orders.get_mut(sym) else {
+            return false;
+        };
 
         let mut exited_to_flat = false;
 
@@ -132,13 +138,14 @@ impl PaperBroker {
             }
 
             let remaining = o.view.qty;
-            if remaining <= 1e-9 {
+            if remaining <= QTY_EPS {
+                o.view.qty = 0.0;
                 o.view.status = OrderStatus::Filled;
                 o.view.updated_epoch_secs = now;
                 continue;
             }
 
-            let is_partial = ctx.rng.gen_bool(0.35);
+            let is_partial = ctx.rng.gen_bool(0.25);
             let fill_qty = if is_partial {
                 (remaining * 0.5).max(0.0001).min(remaining)
             } else {
@@ -168,7 +175,7 @@ impl PaperBroker {
                 }
                 OrderSide::Sell => {
                     *ctx.account_cash += fill.qty * fill.price;
-                    if qty_before > 1e-9 {
+                    if qty_before > QTY_EPS {
                         *ctx.account_realized_pnl += (fill.price - avg_before) * fill.qty;
                     }
                 }
@@ -176,19 +183,48 @@ impl PaperBroker {
 
             apply_fill_to_position(sym, &fill, ctx.pos_qty, ctx.pos_avg);
 
-            let qty_after = *ctx.pos_qty.get(sym).unwrap_or(&0.0);
-            if fill.side == OrderSide::Sell && qty_before > 1e-9 && qty_after.abs() < 1e-9 {
+            // Dust cleanup on the position itself:
+            // if a partial SELL leaves only sub-min-notional residue, treat it as flat
+            // so exec doesn't keep trying to liquidate dust forever.
+            let mut qty_after = *ctx.pos_qty.get(sym).unwrap_or(&0.0);
+            let position_dust_flattened = if fill.side == OrderSide::Sell
+                && qty_after > QTY_EPS
+                && mark > 0.0
+                && qty_after * mark < DUST_MIN_NOTIONAL
+            {
+                ctx.pos_qty.insert(sym.to_string(), 0.0);
+                ctx.pos_avg.insert(sym.to_string(), 0.0);
+                qty_after = 0.0;
+                true
+            } else {
+                false
+            };
+
+            if fill.side == OrderSide::Sell && qty_before > QTY_EPS && qty_after.abs() < QTY_EPS {
                 exited_to_flat = true;
             }
 
-            o.view.qty = (remaining - fill_qty).max(0.0);
+            let mut remaining_after_fill = (remaining - fill_qty).max(0.0);
+
+            // Dust cleanup on the order remainder:
+            // if the leftover slice is tiny, close it out so it doesn't keep a working
+            // order around and create “open order exists” churn.
+            if remaining_after_fill <= QTY_EPS
+                || (mark > 0.0 && remaining_after_fill * mark < DUST_MIN_NOTIONAL)
+                || position_dust_flattened
+            {
+                remaining_after_fill = 0.0;
+            }
+
+            o.view.qty = remaining_after_fill;
             o.view.updated_epoch_secs = now;
 
-            if o.view.qty <= 1e-9 {
+            if o.view.qty <= QTY_EPS {
+                o.view.qty = 0.0;
                 o.view.status = OrderStatus::Filled;
             } else {
                 o.view.status = OrderStatus::Open;
-                o.fill_in_ticks = ctx.rng.gen_range(2..=8);
+                o.fill_in_ticks = ctx.rng.gen_range(1..=4);
             }
 
             let dq = ctx.recent_fills.entry(sym.to_string()).or_default();
@@ -222,6 +258,18 @@ impl PaperBroker {
                     )
                 },
             }));
+
+            if position_dust_flattened {
+                bus.publish_event(EngineEvent::Log(LogEntry {
+                    epoch_secs: now,
+                    level: LogLevel::Trace,
+                    symbol: Some(sym.to_string()),
+                    message: format!(
+                        "Dust cleanup: {} residual position flattened (< ${:.2} notional)",
+                        sym, DUST_MIN_NOTIONAL
+                    ),
+                }));
+            }
         }
 
         oo.retain(|o| !matches!(o.view.status, OrderStatus::Filled));
@@ -234,7 +282,9 @@ impl PaperBroker {
 impl Broker for PaperBroker {
     fn place_order(&mut self, req: BrokerOrderRequest) -> BrokerResult<BrokerOrderResponse> {
         if req.order_type != OrderType::Market {
-            return Err(BrokerError::new("paper broker v0.1 supports market orders only"));
+            return Err(BrokerError::new(
+                "paper broker v0.1 supports market orders only",
+            ));
         }
         // This trait method is not used by the engine yet (engine uses `place_market` with ctx).
         Err(BrokerError::new(
@@ -261,10 +311,10 @@ fn apply_fill_to_position(
     match fill.side {
         OrderSide::Buy => {
             let q1 = q0 + fill.qty;
-            let a1 = if q0.abs() < 1e-9 {
+            let a1 = if q0.abs() < QTY_EPS {
                 fill.price
             } else {
-                ((q0 * a0) + (fill.qty * fill.price)) / q1.max(1e-9)
+                ((q0 * a0) + (fill.qty * fill.price)) / q1.max(QTY_EPS)
             };
             pos_qty.insert(sym.to_string(), q1);
             pos_avg.insert(sym.to_string(), a1);
@@ -273,7 +323,7 @@ fn apply_fill_to_position(
             let sell_qty = fill.qty.min(q0.max(0.0));
             let q1 = q0 - sell_qty;
 
-            if q1.abs() < 1e-9 {
+            if q1.abs() < QTY_EPS {
                 pos_qty.insert(sym.to_string(), 0.0);
                 pos_avg.insert(sym.to_string(), 0.0);
             } else {

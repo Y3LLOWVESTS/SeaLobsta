@@ -7,6 +7,8 @@ use crate::spread::check_spread;
 use hr_broker::BrokerCaps;
 use hr_core::{OrderSide, OrderType, Quote};
 
+const QTY_EPS: f64 = 1e-12;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecIntentKind {
     EnterLong,
@@ -85,13 +87,10 @@ pub struct ExecReject {
 }
 
 pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, ExecReject> {
-    // v0.1: require quote so spread/slippage checks can be honest.
-    let Some(q) = ctx.quote.clone() else {
-        return Err(ExecReject {
-            reason: "exec: missing quote".to_string(),
-            apply_reject_cooldown: true,
-        });
-    };
+    let q = ctx.quote.clone().ok_or_else(|| ExecReject {
+        reason: "exec: missing quote".to_string(),
+        apply_reject_cooldown: true,
+    })?;
 
     // No stacking
     if ctx.settings.no_stacking && ctx.has_open_orders {
@@ -121,7 +120,8 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             } else {
                 (
                     "legacy",
-                    entry_qty_for_symbol(&intent.symbol).unwrap_or(ctx.settings.default_entry_qty),
+                    entry_qty_for_symbol(&intent.symbol)
+                        .unwrap_or(ctx.settings.default_entry_qty),
                 )
             };
 
@@ -135,12 +135,26 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             // Caps: order type support (v0.1 market-only)
             ensure_caps_supports(&ctx.caps, OrderType::Market)?;
 
-            // Caps: precision + mins
+            // Precision first
             buy_qty = caps_adjust_qty(buy_qty, &ctx.caps, ctx.settings.strict_precision)?;
+
+            // Rescue tiny entries by lifting them to the broker's minimum tradeable size.
+            // This fixes legacy table cases like LINK where the configured qty is below
+            // min_notional and would otherwise spam rejects forever.
+            let qty_adj_note = if let Some(min_qty) = min_tradeable_qty(&q, &ctx.caps) {
+                if buy_qty + QTY_EPS < min_qty {
+                    buy_qty = caps_adjust_qty(min_qty, &ctx.caps, ctx.settings.strict_precision)?;
+                    Some("min_tradeable")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             caps_check_qty_and_notional(&q, buy_qty, &ctx.caps)?;
 
-            if buy_qty <= 1e-12 {
+            if buy_qty <= QTY_EPS {
                 return Err(ExecReject {
                     reason: "exec: entry qty too small".to_string(),
                     apply_reject_cooldown: true,
@@ -148,7 +162,8 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             }
 
             // Slippage gate (SIM proxy)
-            let sl = check_market_slippage(OrderSide::Buy, &q, ctx.settings.max_slippage_bps);
+            let sl =
+                check_market_slippage(OrderSide::Buy, &q, ctx.settings.max_slippage_bps);
             if !sl.ok {
                 return Err(ExecReject {
                     reason: sl.reason,
@@ -156,10 +171,16 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
                 });
             }
 
-            let why = format!(
-                "ok: enter_long; qty_src={}; {}; {}",
-                qty_src, sp.reason, sl.reason
-            );
+            let why = match qty_adj_note {
+                Some(adj) => format!(
+                    "ok: enter_long; qty_src={}; qty_adj={}; {}; {}",
+                    qty_src, adj, sp.reason, sl.reason
+                ),
+                None => format!(
+                    "ok: enter_long; qty_src={}; {}; {}",
+                    qty_src, sp.reason, sl.reason
+                ),
+            };
 
             Ok(OrderPlan::market(
                 &intent.symbol,
@@ -187,10 +208,18 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             // Caps: precision + mins
             qty = caps_adjust_qty(qty, &ctx.caps, ctx.settings.strict_precision)?;
 
+            if qty <= QTY_EPS {
+                return Err(ExecReject {
+                    reason: "exec: exit qty rounded to zero".to_string(),
+                    apply_reject_cooldown: false,
+                });
+            }
+
             caps_check_qty_and_notional(&q, qty, &ctx.caps)?;
 
             // Slippage gate (SIM proxy)
-            let sl = check_market_slippage(OrderSide::Sell, &q, ctx.settings.max_slippage_bps);
+            let sl =
+                check_market_slippage(OrderSide::Sell, &q, ctx.settings.max_slippage_bps);
             if !sl.ok {
                 return Err(ExecReject {
                     reason: sl.reason,
@@ -213,27 +242,22 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
 }
 
 fn ensure_caps_supports(caps: &BrokerCaps, t: OrderType) -> Result<(), ExecReject> {
-    if !caps.supports(t) {
-        return Err(ExecReject {
-            reason: format!("exec: broker does not support {:?}", t),
+    if caps.supports(t) {
+        Ok(())
+    } else {
+        Err(ExecReject {
+            reason: format!("exec: broker does not support {}", t.label()),
             apply_reject_cooldown: true,
-        });
+        })
     }
-    Ok(())
 }
 
-/// Adjust qty to respect broker precision rules.
-///
-/// - If strict_precision=false: quantize DOWN to caps precision.
-/// - If strict_precision=true: allow tiny float noise; otherwise reject.
-fn caps_adjust_qty(qty: f64, caps: &BrokerCaps, strict_precision: bool) -> Result<f64, ExecReject> {
-    if !qty.is_finite() {
-        return Err(ExecReject {
-            reason: "exec: qty not finite".to_string(),
-            apply_reject_cooldown: true,
-        });
-    }
-    if qty <= 0.0 {
+fn caps_adjust_qty(
+    qty: f64,
+    caps: &BrokerCaps,
+    strict_precision: bool,
+) -> Result<f64, ExecReject> {
+    if !qty.is_finite() || qty <= 0.0 {
         return Err(ExecReject {
             reason: "exec: qty <= 0".to_string(),
             apply_reject_cooldown: true,
@@ -244,31 +268,74 @@ fn caps_adjust_qty(qty: f64, caps: &BrokerCaps, strict_precision: bool) -> Resul
         return Ok(qty);
     };
 
-    let factor = 10_f64.powi(p as i32);
+    let factor = 10_f64.powi((p.min(12)) as i32);
     if !factor.is_finite() || factor <= 0.0 {
         return Ok(qty);
     }
 
-    let scaled = qty * factor;
-
     if strict_precision {
-        let nearest = scaled.round();
-        // tolerate float representation noise
-        let eps = 1e-3;
-        if (scaled - nearest).abs() > eps {
+        let rounded = (qty * factor).round() / factor;
+        if (rounded - qty).abs() > 1e-12 {
             return Err(ExecReject {
-                reason: format!("exec: qty precision > {} dp (strict)", p),
+                reason: format!(
+                    "exec: qty {:.10} exceeds qty_precision {}",
+                    qty, p
+                ),
                 apply_reject_cooldown: true,
             });
         }
-        Ok(nearest / factor)
+        Ok(rounded)
     } else {
-        Ok(scaled.floor() / factor)
+        Ok((qty * factor).floor() / factor)
+    }
+}
+
+fn quantize_qty_up(qty: f64, caps: &BrokerCaps) -> f64 {
+    let Some(p) = caps.qty_precision else {
+        return qty;
+    };
+
+    let factor = 10_f64.powi((p.min(12)) as i32);
+    if !factor.is_finite() || factor <= 0.0 {
+        return qty;
+    }
+
+    (qty * factor).ceil() / factor
+}
+
+fn min_tradeable_qty(q: &Quote, caps: &BrokerCaps) -> Option<f64> {
+    let px = q.mark.max(0.0);
+    if !px.is_finite() || px <= 0.0 {
+        return None;
+    }
+
+    let mut qty = 0.0_f64;
+
+    if let Some(minq) = caps.min_qty {
+        if minq.is_finite() && minq > 0.0 {
+            qty = qty.max(minq);
+        }
+    }
+
+    if let Some(minn) = caps.min_notional {
+        if minn.is_finite() && minn > 0.0 {
+            qty = qty.max(minn / px);
+        }
+    }
+
+    if qty <= 0.0 || !qty.is_finite() {
+        None
+    } else {
+        Some(quantize_qty_up(qty, caps))
     }
 }
 
 /// Enforce broker min_qty and min_notional if provided.
-fn caps_check_qty_and_notional(q: &Quote, qty: f64, caps: &BrokerCaps) -> Result<(), ExecReject> {
+fn caps_check_qty_and_notional(
+    q: &Quote,
+    qty: f64,
+    caps: &BrokerCaps,
+) -> Result<(), ExecReject> {
     if qty <= 0.0 {
         return Err(ExecReject {
             reason: "exec: qty <= 0".to_string(),
@@ -296,7 +363,10 @@ fn caps_check_qty_and_notional(q: &Quote, qty: f64, caps: &BrokerCaps) -> Result
         let notional = qty * px;
         if notional + 1e-9 < minn {
             return Err(ExecReject {
-                reason: format!("exec: notional {:.4} < min_notional {:.4}", notional, minn),
+                reason: format!(
+                    "exec: notional {:.4} < min_notional {:.4}",
+                    notional, minn
+                ),
                 apply_reject_cooldown: true,
             });
         }
@@ -314,7 +384,7 @@ fn entry_qty_for_symbol(sym: &str) -> Option<f64> {
         "SOL-USD" => 0.0180,
         "DOGE-USD" => 800.0,
         "AVAX-USD" => 0.42,
-        "LINK-USD" => 0.0082,
+        "LINK-USD" => 0.0650,
         _ => return None,
     };
     Some(q)
