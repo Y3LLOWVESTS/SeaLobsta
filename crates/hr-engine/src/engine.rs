@@ -16,6 +16,10 @@ pub fn spawn_sim_engine(bus: hr_bus::Bus) {
         let mut state = EngineState::new();
         let mut cmd_rx = bus.subscribe_cmds();
 
+        // Prepare persist tap before any initial events so selected logs/events are
+        // visible from tick 0.
+        loops::persist::prepare(&bus);
+
         // publish initial config snapshot so GUI + replay have truth from tick 0
         bus.publish_event(EngineEvent::DecisionConfig(state.decision_cfg.clone()));
 
@@ -51,6 +55,10 @@ pub fn spawn_sim_engine(bus: hr_bus::Bus) {
 pub fn run_sim_ticks(bus: hr_bus::Bus, ticks: u64) {
     let mut state = EngineState::new();
     let mut cmd_rx = bus.subscribe_cmds();
+
+    // Prepare persist tap before any initial events so selected logs/events are
+    // visible from tick 0.
+    loops::persist::prepare(&bus);
 
     // publish initial config snapshot so capture journals the config early
     bus.publish_event(EngineEvent::DecisionConfig(state.decision_cfg.clone()));
@@ -169,6 +177,10 @@ pub fn run_backtest_from_journal(
         state.journal = None;
     }
 
+    // Prepare persist tap before any initial events so selected logs/events are
+    // visible from tick 0.
+    loops::persist::prepare(&bus);
+
     // Publish initial config snapshot so output journals have truth from tick 0
     bus.publish_event(EngineEvent::DecisionConfig(state.decision_cfg.clone()));
 
@@ -200,7 +212,7 @@ pub fn run_backtest_from_journal(
 
     // Best-effort flush at end.
     if let Some(j) = state.journal.as_mut() {
-        let _ = j.flush();
+        let _ = j.flush_and_sync();
     }
 
     Ok(BacktestStats {

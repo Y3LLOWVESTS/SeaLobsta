@@ -49,6 +49,22 @@ impl JsonlJournal {
     pub fn flush(&mut self) -> std::io::Result<()> {
         self.w.flush()
     }
+
+    /// Flush userspace buffers and ask the OS to sync file data.
+    ///
+    /// We only use this on snapshot flushes, not for every tiny append, so replay/report
+    /// truth gets stronger without paying the cost on every single record.
+    pub fn flush_and_sync(&mut self) -> std::io::Result<()> {
+        self.w.flush()?;
+        self.w.get_ref().sync_data()
+    }
+}
+
+impl Drop for JsonlJournal {
+    fn drop(&mut self) {
+        let _ = self.w.flush();
+        let _ = self.w.get_ref().sync_data();
+    }
 }
 
 /// Streaming JSONL reader (does NOT load whole file into memory).

@@ -8,6 +8,36 @@ use std::path::Path;
 
 use crate::commands::run;
 
+const SNAPSHOT_ENV: &str = "HOODRUNNER_SNAPSHOT_EVERY_TICK";
+
+struct EnvGuard {
+    key: &'static str,
+    old: Option<String>,
+}
+
+impl EnvGuard {
+    fn set_or_unset(key: &'static str, value: Option<&str>) -> Self {
+        let old = std::env::var(key).ok();
+
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+
+        Self { key, old }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        if let Some(v) = self.old.as_ref() {
+            std::env::set_var(self.key, v);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
 fn default_paper_output_from_input(input: &str) -> String {
     let s = input.trim();
     if let Some(stripped) = s.strip_suffix(".jsonl") {
@@ -63,6 +93,14 @@ pub fn paper(
     if let Some(input) = input {
         let out = journal.unwrap_or_else(|| default_paper_output_from_input(&input));
 
+        if append {
+            println!("WARN: --append is ignored in replay-driven paper mode.");
+        }
+
+        if Path::new(&input) == Path::new(&out) {
+            bail!("Paper(replay) output journal must differ from input journal.");
+        }
+
         let (candles, first_ts, last_ts) = preflight_candle_range(&input)?;
         if candles == 0 {
             bail!("Paper(replay) input contains 0 Candle records: {input}");
@@ -103,11 +141,11 @@ pub fn paper(
         // Ensure the output journal is clean (JsonlJournal is append-only).
         let _ = std::fs::remove_file(&out);
 
-        if snapshot_every_tick {
-            std::env::set_var("HOODRUNNER_SNAPSHOT_EVERY_TICK", "1");
+        let _snapshot_env = if snapshot_every_tick {
+            EnvGuard::set_or_unset(SNAPSHOT_ENV, Some("1"))
         } else {
-            std::env::remove_var("HOODRUNNER_SNAPSHOT_EVERY_TICK");
-        }
+            EnvGuard::set_or_unset(SNAPSHOT_ENV, None)
+        };
 
         // Large bus buffer: replay/backtest can be bursty.
         let bus = Bus::new(16_384);
@@ -154,13 +192,25 @@ pub fn paper(
         let _ = std::fs::remove_file(&journal);
     }
 
+    let _snapshot_env = if snapshot_every_tick {
+        EnvGuard::set_or_unset(SNAPSHOT_ENV, Some("1"))
+    } else {
+        EnvGuard::set_or_unset(SNAPSHOT_ENV, None)
+    };
+
     // Reuse the existing headless runner, but ensure we always journal.
     if let Some(n) = ticks {
         run::run_headless_ticks(Some(journal.clone()), symbol, timeframe, n)?;
-        println!("Paper run complete (synthetic, ticks={}).", n);
+        println!(
+            "Paper run complete (synthetic, ticks={}, snapshot_every_tick={}).",
+            n, snapshot_every_tick
+        );
     } else {
         run::run_headless(Some(journal.clone()), symbol, timeframe, secs)?;
-        println!("Paper run complete (synthetic, secs={}).", secs);
+        println!(
+            "Paper run complete (synthetic, secs={}, snapshot_every_tick={}).",
+            secs, snapshot_every_tick
+        );
     }
 
     println!();

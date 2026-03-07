@@ -88,6 +88,12 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
             StrategyIntentKind::ExitLong => ("exit", IntentKind::ExitLong),
         };
 
+        // Early entry suppression:
+        // if operator disabled entries (or kill is active), do not even emit an Enter intent.
+        if pending_kind == IntentKind::EnterLong && !state.entries_allowed() {
+            continue;
+        }
+
         // Min-hold gate (only blocks exits while position is open)
         if pending_kind == IntentKind::ExitLong && qty > 1e-9 && cfg.min_hold_secs > 0 {
             let now = state.now_epoch_secs();

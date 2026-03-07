@@ -275,21 +275,31 @@ impl EngineState {
             .insert(sym.to_string(), now.saturating_add(secs));
     }
 
+    pub fn min_intent_interval_remaining_secs(&self, sym: &str) -> u64 {
+        let min_interval = self.decision_cfg.throttle.min_intent_interval_secs;
+        if min_interval == 0 {
+            return 0;
+        }
+
+        let now = self.now_epoch_secs();
+        let last = *self.last_intent_epoch_secs.get(sym).unwrap_or(&0);
+        if last == 0 {
+            return 0;
+        }
+
+        let elapsed = now.saturating_sub(last);
+        min_interval.saturating_sub(elapsed)
+    }
+
     pub fn can_emit_new_intent(&self, sym: &str) -> bool {
         if self.cooldown_remaining_secs(sym) > 0 {
             return false;
         }
 
-        let min_interval = self.decision_cfg.throttle.min_intent_interval_secs;
-        if min_interval == 0 {
-            return true;
-        }
-
-        let now = self.now_epoch_secs();
-        let last = *self.last_intent_epoch_secs.get(sym).unwrap_or(&0);
-        if last > 0 && now.saturating_sub(last) < min_interval {
+        if self.min_intent_interval_remaining_secs(sym) > 0 {
             return false;
         }
+
         true
     }
 
@@ -332,6 +342,10 @@ impl EngineState {
 
     pub fn open_order_sides(&self, sym: &str) -> OpenSides {
         self.open_sides(sym)
+    }
+
+    pub fn entries_allowed(&self) -> bool {
+        !self.bot.entries_disabled && !self.kill_active && self.bot.state != BotState::Paused
     }
 }
 

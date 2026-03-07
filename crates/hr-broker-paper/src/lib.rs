@@ -145,11 +145,18 @@ impl PaperBroker {
                 continue;
             }
 
-            let is_partial = ctx.rng.gen_bool(0.25);
-            let fill_qty = if is_partial {
+            let proposed_fill_qty = if ctx.rng.gen_bool(0.25) {
                 (remaining * 0.5).max(0.0001).min(remaining)
             } else {
                 remaining
+            };
+
+            let (fill_qty, is_partial) = if o.view.side == OrderSide::Sell {
+                normalize_sell_fill_qty(remaining, proposed_fill_qty, mark)
+            } else {
+                let fill_qty = proposed_fill_qty.clamp(0.0, remaining);
+                let is_partial = fill_qty + QTY_EPS < remaining;
+                (fill_qty, is_partial)
             };
 
             let fill_id = *ctx.next_fill_id;
@@ -183,38 +190,27 @@ impl PaperBroker {
 
             apply_fill_to_position(sym, &fill, ctx.pos_qty, ctx.pos_avg);
 
-            // Dust cleanup on the position itself:
-            // if a partial SELL leaves only sub-min-notional residue, treat it as flat
-            // so exec doesn't keep trying to liquidate dust forever.
+            // Safety cleanup:
+            // if a SELL still leaves only sub-min-notional residue (for example due to
+            // precision/rounding or prior inconsistent state), flatten it so exec does
+            // not keep trying to liquidate dust forever.
             let mut qty_after = *ctx.pos_qty.get(sym).unwrap_or(&0.0);
-            let position_dust_flattened = if fill.side == OrderSide::Sell
-                && qty_after > QTY_EPS
-                && mark > 0.0
-                && qty_after * mark < DUST_MIN_NOTIONAL
-            {
+            let position_dust_flattened =
+                fill.side == OrderSide::Sell && should_flatten_dust_position(qty_after, mark);
+
+            if position_dust_flattened {
                 ctx.pos_qty.insert(sym.to_string(), 0.0);
                 ctx.pos_avg.insert(sym.to_string(), 0.0);
                 qty_after = 0.0;
-                true
-            } else {
-                false
-            };
+            }
 
             if fill.side == OrderSide::Sell && qty_before > QTY_EPS && qty_after.abs() < QTY_EPS {
                 exited_to_flat = true;
             }
 
-            let mut remaining_after_fill = (remaining - fill_qty).max(0.0);
-
-            // Dust cleanup on the order remainder:
-            // if the leftover slice is tiny, close it out so it doesn't keep a working
-            // order around and create “open order exists” churn.
-            if remaining_after_fill <= QTY_EPS
-                || (mark > 0.0 && remaining_after_fill * mark < DUST_MIN_NOTIONAL)
-                || position_dust_flattened
-            {
-                remaining_after_fill = 0.0;
-            }
+            let remaining_after_fill = (remaining - fill_qty).max(0.0);
+            let remaining_after_fill =
+                normalize_order_remainder(remaining_after_fill, mark, position_dust_flattened);
 
             o.view.qty = remaining_after_fill;
             o.view.updated_epoch_secs = now;
@@ -299,6 +295,57 @@ impl Broker for PaperBroker {
     }
 }
 
+fn is_dust_notional(qty: f64, mark: f64) -> bool {
+    qty.is_finite() && qty > QTY_EPS && mark.is_finite() && mark > 0.0 && (qty * mark) < DUST_MIN_NOTIONAL
+}
+
+fn normalize_sell_fill_qty(remaining: f64, proposed_fill_qty: f64, mark: f64) -> (f64, bool) {
+    let remaining = remaining.max(0.0);
+    if remaining <= QTY_EPS {
+        return (0.0, false);
+    }
+
+    let mut fill_qty = proposed_fill_qty.clamp(0.0, remaining);
+    let mut is_partial = fill_qty + QTY_EPS < remaining;
+
+    // If a SELL partial would leave only dust behind, promote it to a full fill.
+    // This avoids the old behavior where the broker would silently flatten the
+    // residue without a corresponding fill/cashflow, which distorted blotter math.
+    if is_partial {
+        let rem_after = (remaining - fill_qty).max(0.0);
+        if rem_after > QTY_EPS && is_dust_notional(rem_after, mark) {
+            fill_qty = remaining;
+            is_partial = false;
+        }
+    }
+
+    (fill_qty, is_partial)
+}
+
+fn should_flatten_dust_position(qty_after: f64, mark: f64) -> bool {
+    is_dust_notional(qty_after, mark)
+}
+
+fn normalize_order_remainder(
+    remaining_after_fill: f64,
+    mark: f64,
+    position_dust_flattened: bool,
+) -> f64 {
+    let remaining_after_fill = remaining_after_fill.max(0.0);
+
+    // Dust cleanup on the order remainder:
+    // if the leftover slice is tiny, close it out so it doesn't keep a working
+    // order around and create “open order exists” churn.
+    if remaining_after_fill <= QTY_EPS
+        || is_dust_notional(remaining_after_fill, mark)
+        || position_dust_flattened
+    {
+        0.0
+    } else {
+        remaining_after_fill
+    }
+}
+
 fn apply_fill_to_position(
     sym: &str,
     fill: &FillView,
@@ -331,5 +378,38 @@ fn apply_fill_to_position(
                 pos_avg.insert(sym.to_string(), a0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sell_partial_that_would_leave_dust_is_promoted_to_full_fill() {
+        let (fill_qty, is_partial) = normalize_sell_fill_qty(0.01, 0.005, 100.0);
+        assert_eq!(fill_qty, 0.01);
+        assert!(!is_partial);
+    }
+
+    #[test]
+    fn sell_partial_that_leaves_non_dust_stays_partial() {
+        let (fill_qty, is_partial) = normalize_sell_fill_qty(0.05, 0.02, 100.0);
+        assert_eq!(fill_qty, 0.02);
+        assert!(is_partial);
+    }
+
+    #[test]
+    fn dust_position_is_flattened_after_sell() {
+        assert!(should_flatten_dust_position(0.009, 100.0)); // $0.90
+        assert!(!should_flatten_dust_position(0.02, 100.0)); // $2.00
+    }
+
+    #[test]
+    fn tiny_remainder_is_cleared_from_working_order() {
+        assert_eq!(normalize_order_remainder(0.005, 100.0, false), 0.0); // $0.50 dust
+        assert_eq!(normalize_order_remainder(0.0, 100.0, false), 0.0);
+        assert_eq!(normalize_order_remainder(0.02, 100.0, true), 0.0);
+        assert_eq!(normalize_order_remainder(0.02, 100.0, false), 0.02);
     }
 }

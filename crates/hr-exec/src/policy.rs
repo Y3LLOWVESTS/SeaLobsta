@@ -1,5 +1,3 @@
-// crates/hr-exec/src/policy.rs
-
 use crate::order_plan::{OrderPlan, PlannedOrderKind};
 use crate::replace::ReplacePolicy;
 use crate::slippage::check_market_slippage;
@@ -8,6 +6,8 @@ use hr_broker::BrokerCaps;
 use hr_core::{OrderSide, OrderType, Quote};
 
 const QTY_EPS: f64 = 1e-12;
+const MIN_NOTIONAL_BUFFER_BPS: f64 = 25.0;
+const MIN_NOTIONAL_BUFFER_ABS: f64 = 1e-9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecIntentKind {
@@ -41,7 +41,10 @@ pub struct ExecSettings {
     pub replace_policy: ReplacePolicy,
 
     /// If true: reject qty that cannot be represented at caps precision.
-    /// If false: quantize DOWN to caps precision.
+    /// If false: quantize DOWN to caps precision for ordinary sizing.
+    ///
+    /// Note: entry minimum-rescue may still quantize UP internally so the
+    /// final order remains tradeable after precision/min-notional enforcement.
     ///
     /// v0.1 default: false (quantize) to avoid float-noise rejections in SIM/replay.
     pub strict_precision: bool,
@@ -135,16 +138,16 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             // Caps: order type support (v0.1 market-only)
             ensure_caps_supports(&ctx.caps, OrderType::Market)?;
 
-            // Precision first
+            // Ordinary precision handling first.
             buy_qty = caps_adjust_qty(buy_qty, &ctx.caps, ctx.settings.strict_precision)?;
 
-            // Rescue tiny entries by lifting them to the broker's minimum tradeable size.
-            // This fixes legacy table cases like LINK where the configured qty is below
-            // min_notional and would otherwise spam rejects forever.
+            // Then enforce a safe, precision-aware minimum tradeable quantity.
+            // This uses a small buffer above exact min_notional so we do not land
+            // right on the edge and fall back below minimum after quantization.
             let qty_adj_note = if let Some(min_qty) = min_tradeable_qty(&q, &ctx.caps) {
                 if buy_qty + QTY_EPS < min_qty {
-                    buy_qty = caps_adjust_qty(min_qty, &ctx.caps, ctx.settings.strict_precision)?;
-                    Some("min_tradeable")
+                    buy_qty = min_qty;
+                    Some("min_tradeable_buffered")
                 } else {
                     None
                 }
@@ -162,8 +165,7 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             }
 
             // Slippage gate (SIM proxy)
-            let sl =
-                check_market_slippage(OrderSide::Buy, &q, ctx.settings.max_slippage_bps);
+            let sl = check_market_slippage(OrderSide::Buy, &q, ctx.settings.max_slippage_bps);
             if !sl.ok {
                 return Err(ExecReject {
                     reason: sl.reason,
@@ -205,7 +207,7 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             // Caps: order type support (v0.1 market-only)
             ensure_caps_supports(&ctx.caps, OrderType::Market)?;
 
-            // Caps: precision + mins
+            // Quantize the full close qty to venue precision.
             qty = caps_adjust_qty(qty, &ctx.caps, ctx.settings.strict_precision)?;
 
             if qty <= QTY_EPS {
@@ -215,11 +217,14 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
                 });
             }
 
-            caps_check_qty_and_notional(&q, qty, &ctx.caps)?;
+            // Close-only exception:
+            // ExitLong in v0.1 is always a full-position close intent, not a partial take-profit.
+            // If the current position drifts below venue min_qty/min_notional, we still allow
+            // the reducing close instead of rejecting forever.
+            let close_adj_note = caps_check_close_qty_and_notional(&q, qty, &ctx.caps)?;
 
             // Slippage gate (SIM proxy)
-            let sl =
-                check_market_slippage(OrderSide::Sell, &q, ctx.settings.max_slippage_bps);
+            let sl = check_market_slippage(OrderSide::Sell, &q, ctx.settings.max_slippage_bps);
             if !sl.ok {
                 return Err(ExecReject {
                     reason: sl.reason,
@@ -227,7 +232,10 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
                 });
             }
 
-            let why = format!("ok: exit_long; {}; {}", sp.reason, sl.reason);
+            let why = match close_adj_note {
+                Some(adj) => format!("ok: exit_long; qty_adj={}; {}; {}", adj, sp.reason, sl.reason),
+                None => format!("ok: exit_long; {}; {}", sp.reason, sl.reason),
+            };
 
             Ok(OrderPlan::market(
                 &intent.symbol,
@@ -277,10 +285,7 @@ fn caps_adjust_qty(
         let rounded = (qty * factor).round() / factor;
         if (rounded - qty).abs() > 1e-12 {
             return Err(ExecReject {
-                reason: format!(
-                    "exec: qty {:.10} exceeds qty_precision {}",
-                    qty, p
-                ),
+                reason: format!("exec: qty {:.10} exceeds qty_precision {}", qty, p),
                 apply_reject_cooldown: true,
             });
         }
@@ -303,6 +308,14 @@ fn quantize_qty_up(qty: f64, caps: &BrokerCaps) -> f64 {
     (qty * factor).ceil() / factor
 }
 
+fn buffered_min_notional(minn: f64) -> f64 {
+    if !minn.is_finite() || minn <= 0.0 {
+        return minn;
+    }
+
+    (minn * (1.0 + (MIN_NOTIONAL_BUFFER_BPS / 10_000.0))) + MIN_NOTIONAL_BUFFER_ABS
+}
+
 fn min_tradeable_qty(q: &Quote, caps: &BrokerCaps) -> Option<f64> {
     let px = q.mark.max(0.0);
     if !px.is_finite() || px <= 0.0 {
@@ -319,7 +332,8 @@ fn min_tradeable_qty(q: &Quote, caps: &BrokerCaps) -> Option<f64> {
 
     if let Some(minn) = caps.min_notional {
         if minn.is_finite() && minn > 0.0 {
-            qty = qty.max(minn / px);
+            let target_notional = buffered_min_notional(minn);
+            qty = qty.max(target_notional / px);
         }
     }
 
@@ -330,7 +344,7 @@ fn min_tradeable_qty(q: &Quote, caps: &BrokerCaps) -> Option<f64> {
     }
 }
 
-/// Enforce broker min_qty and min_notional if provided.
+/// Enforce broker min_qty and min_notional if provided (strict entry path).
 fn caps_check_qty_and_notional(
     q: &Quote,
     qty: f64,
@@ -375,6 +389,53 @@ fn caps_check_qty_and_notional(
     Ok(())
 }
 
+/// Close-only validation.
+///
+/// For v0.1 ExitLong, we allow a reducing close even when the current position's
+/// notional/qty has drifted below entry minima. We still reject obviously-invalid
+/// quantities/marks, but below-min closes become tagged exceptions instead of rejects.
+fn caps_check_close_qty_and_notional(
+    q: &Quote,
+    qty: f64,
+    caps: &BrokerCaps,
+) -> Result<Option<&'static str>, ExecReject> {
+    if qty <= 0.0 {
+        return Err(ExecReject {
+            reason: "exec: qty <= 0".to_string(),
+            apply_reject_cooldown: false,
+        });
+    }
+
+    let below_min_qty = if let Some(minq) = caps.min_qty {
+        qty + 1e-12 < minq
+    } else {
+        false
+    };
+
+    let below_min_notional = if let Some(minn) = caps.min_notional {
+        let px = q.mark.max(0.0);
+        if px <= 0.0 {
+            return Err(ExecReject {
+                reason: "exec: invalid mark for notional calc".to_string(),
+                apply_reject_cooldown: false,
+            });
+        }
+        let notional = qty * px;
+        notional + 1e-9 < minn
+    } else {
+        false
+    };
+
+    let note = match (below_min_qty, below_min_notional) {
+        (false, false) => None,
+        (true, false) => Some("close_below_min_qty"),
+        (false, true) => Some("close_below_min_notional"),
+        (true, true) => Some("close_below_min_qty_notional"),
+    };
+
+    Ok(note)
+}
+
 /// Behavior-preserving entry sizing moved from engine exec.rs.
 /// (We can replace this entirely once ATR sizing is battle-tested.)
 fn entry_qty_for_symbol(sym: &str) -> Option<f64> {
@@ -388,4 +449,175 @@ fn entry_qty_for_symbol(sym: &str) -> Option<f64> {
         _ => return None,
     };
     Some(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_eq(a: f64, b: f64) {
+        assert!(
+            (a - b).abs() <= 1e-12,
+            "expected {} ~= {}, diff={}",
+            a,
+            b,
+            (a - b).abs()
+        );
+    }
+
+    fn test_quote(mark: f64) -> Quote {
+        Quote {
+            symbol: "TEST-USD".to_string(),
+            bid: mark,
+            ask: mark,
+            mark,
+            epoch_secs: 1,
+        }
+    }
+
+    fn test_caps(
+        min_qty: Option<f64>,
+        min_notional: Option<f64>,
+        qty_precision: Option<u32>,
+    ) -> BrokerCaps {
+        BrokerCaps {
+            supported_order_types: vec![OrderType::Market],
+            supports_cancel_all: true,
+            supports_replace: false,
+            min_qty,
+            min_notional,
+            qty_precision,
+            price_precision: Some(2),
+        }
+    }
+
+    fn base_settings() -> ExecSettings {
+        ExecSettings {
+            max_spread_bps: 25.0,
+            max_slippage_bps: 30.0,
+            no_stacking: true,
+            default_entry_qty: 0.01,
+            replace_policy: ReplacePolicy::default(),
+            strict_precision: false,
+        }
+    }
+
+    #[test]
+    fn exit_long_allows_close_below_min_notional() {
+        let intent = ExecIntent {
+            symbol: "TEST-USD".to_string(),
+            kind: ExecIntentKind::ExitLong,
+            reason: "test exit".to_string(),
+        };
+
+        let ctx = ExecContext {
+            quote: Some(test_quote(100.0)),
+            pos_qty: 0.05, // $5 notional
+            has_open_orders: false,
+            entry_qty_override: None,
+            caps: test_caps(Some(0.001), Some(10.0), Some(4)),
+            settings: base_settings(),
+        };
+
+        let plan = build_plan(&intent, &ctx).expect("close-only exit should be allowed");
+        assert_eq!(plan.kind, PlannedOrderKind::Exit);
+        approx_eq(plan.orders[0].qty, 0.05);
+        assert!(plan.exec_reason.contains("qty_adj=close_below_min_notional"));
+    }
+
+    #[test]
+    fn exit_long_allows_close_below_min_qty() {
+        let intent = ExecIntent {
+            symbol: "TEST-USD".to_string(),
+            kind: ExecIntentKind::ExitLong,
+            reason: "test exit".to_string(),
+        };
+
+        let ctx = ExecContext {
+            quote: Some(test_quote(100.0)),
+            pos_qty: 0.05, // above $1 notional, below min_qty
+            has_open_orders: false,
+            entry_qty_override: None,
+            caps: test_caps(Some(0.10), Some(1.0), Some(4)),
+            settings: base_settings(),
+        };
+
+        let plan = build_plan(&intent, &ctx).expect("close-only exit should be allowed");
+        assert_eq!(plan.kind, PlannedOrderKind::Exit);
+        approx_eq(plan.orders[0].qty, 0.05);
+        assert!(plan.exec_reason.contains("qty_adj=close_below_min_qty"));
+    }
+
+    #[test]
+    fn exit_long_allows_close_below_both_qty_and_notional() {
+        let intent = ExecIntent {
+            symbol: "TEST-USD".to_string(),
+            kind: ExecIntentKind::ExitLong,
+            reason: "test exit".to_string(),
+        };
+
+        let ctx = ExecContext {
+            quote: Some(test_quote(100.0)),
+            pos_qty: 0.05, // below min_qty and below $10 notional
+            has_open_orders: false,
+            entry_qty_override: None,
+            caps: test_caps(Some(0.10), Some(10.0), Some(4)),
+            settings: base_settings(),
+        };
+
+        let plan = build_plan(&intent, &ctx).expect("close-only exit should be allowed");
+        assert_eq!(plan.kind, PlannedOrderKind::Exit);
+        approx_eq(plan.orders[0].qty, 0.05);
+        assert!(plan
+            .exec_reason
+            .contains("qty_adj=close_below_min_qty_notional"));
+    }
+
+    #[test]
+    fn enter_long_rescues_to_buffered_tradeable_qty() {
+        let intent = ExecIntent {
+            symbol: "TEST-USD".to_string(),
+            kind: ExecIntentKind::EnterLong,
+            reason: "test entry".to_string(),
+        };
+
+        let ctx = ExecContext {
+            quote: Some(test_quote(100.0)),
+            pos_qty: 0.0,
+            has_open_orders: false,
+            entry_qty_override: Some(0.01),
+            caps: test_caps(Some(0.01), Some(10.0), Some(2)),
+            settings: base_settings(),
+        };
+
+        let plan = build_plan(&intent, &ctx).expect("entry should be rescued upward");
+        assert_eq!(plan.kind, PlannedOrderKind::Entry);
+        approx_eq(plan.orders[0].qty, 0.11);
+        assert!(plan.exec_reason.contains("qty_src=override"));
+        assert!(plan.exec_reason.contains("qty_adj=min_tradeable_buffered"));
+    }
+
+    #[test]
+    fn strict_precision_rejects_unrepresentable_qty() {
+        let intent = ExecIntent {
+            symbol: "TEST-USD".to_string(),
+            kind: ExecIntentKind::EnterLong,
+            reason: "test entry".to_string(),
+        };
+
+        let mut settings = base_settings();
+        settings.strict_precision = true;
+
+        let ctx = ExecContext {
+            quote: Some(test_quote(100.0)),
+            pos_qty: 0.0,
+            has_open_orders: false,
+            entry_qty_override: Some(0.12345),
+            caps: test_caps(Some(0.001), Some(1.0), Some(2)),
+            settings,
+        };
+
+        let err = build_plan(&intent, &ctx).expect_err("strict precision should reject");
+        assert!(err.reason.contains("exceeds qty_precision 2"));
+    }
 }

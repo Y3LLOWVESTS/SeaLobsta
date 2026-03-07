@@ -2,7 +2,18 @@
 set -euo pipefail
 
 OUTDIR="${OUTDIR:-./data/runs}"
-SECS="${SECS:-120}"
+
+# Benchmark mode:
+#   smoke   => quick run, default 120s
+#   compare => longer run, default 300s
+#   both    => run smoke and compare back-to-back
+BENCH="${BENCH:-smoke}"
+
+# Optional override for whichever bench is being run.
+SECS_OVERRIDE="${SECS:-}"
+
+SMOKE_SECS="${SMOKE_SECS:-120}"
+COMPARE_SECS="${COMPARE_SECS:-300}"
 
 INPUT=""
 SYMBOL="${SYMBOL:-SOL-USD}"
@@ -19,8 +30,20 @@ while [[ $# -gt 0 ]]; do
       OUTDIR="${2:-$OUTDIR}"
       shift 2
       ;;
+    --bench)
+      BENCH="${2:-$BENCH}"
+      shift 2
+      ;;
     --secs)
-      SECS="${2:-$SECS}"
+      SECS_OVERRIDE="${2:-$SECS_OVERRIDE}"
+      shift 2
+      ;;
+    --smoke-secs)
+      SMOKE_SECS="${2:-$SMOKE_SECS}"
+      shift 2
+      ;;
+    --compare-secs)
+      COMPARE_SECS="${2:-$COMPARE_SECS}"
       shift 2
       ;;
     --input)
@@ -62,15 +85,85 @@ mkdir -p "$OUTDIR"
 
 ts="$(date -u +"%Y%m%d_%H%M%S")"
 
+bench_secs() {
+  local bench="$1"
+
+  if [[ -n "$SECS_OVERRIDE" ]]; then
+    printf "%s" "$SECS_OVERRIDE"
+    return 0
+  fi
+
+  case "$bench" in
+    smoke) printf "%s" "$SMOKE_SECS" ;;
+    compare) printf "%s" "$COMPARE_SECS" ;;
+    *)
+      echo "Unknown bench: $bench" >&2
+      exit 2
+      ;;
+  esac
+}
+
+activity_label() {
+  local trades="$1"
+
+  if [[ -z "$trades" || "$trades" == "-" ]]; then
+    printf "%s" "-"
+    return 0
+  fi
+
+  if ! [[ "$trades" =~ ^[0-9]+$ ]]; then
+    printf "%s" "-"
+    return 0
+  fi
+
+  if (( trades == 0 )); then
+    printf "%s" "none"
+  elif (( trades <= 2 )); then
+    printf "%s" "sparse"
+  elif (( trades <= 6 )); then
+    printf "%s" "moderate"
+  else
+    printf "%s" "active"
+  fi
+}
+
+yesno01() {
+  case "${1:-}" in
+    1) printf "%s" "yes" ;;
+    0) printf "%s" "no" ;;
+    *) printf "%s" "-" ;;
+  esac
+}
+
+structural_status() {
+  local reject_free="${1:-}"
+  local flat_end="${2:-}"
+
+  if [[ "$reject_free" == "1" && "$flat_end" == "1" ]]; then
+    printf "%s" "clean"
+  elif [[ "$reject_free" == "1" ]]; then
+    printf "%s" "open_end"
+  elif [[ "$reject_free" == "0" ]]; then
+    printf "%s" "reject_noise"
+  else
+    printf "%s" "-"
+  fi
+}
+
 run_one() {
-  local preset="$1"
-  local journal="$OUTDIR/${ts}_${preset}.jsonl"
-  local report_out="$OUTDIR/${ts}_${preset}.report.txt"
-  local summary_out="$OUTDIR/${ts}_${preset}.summary.txt"
+  local bench="$1"
+  local preset="$2"
+  local secs="$3"
+
+  local journal="$OUTDIR/${ts}_${bench}_${preset}.jsonl"
+  local report_out="$OUTDIR/${ts}_${bench}_${preset}.report.txt"
+  local summary_out="$OUTDIR/${ts}_${bench}_${preset}.summary.txt"
 
   echo
   echo "=============================="
+  echo "Bench:  $bench"
   echo "Preset: $preset"
+  echo "Secs:   $secs"
   echo "Journal: $journal"
   echo "=============================="
 
@@ -78,15 +171,16 @@ run_one() {
     export SNAPSHOT_EVERY_TICK="$SNAPSHOT_EVERY_TICK"
 
     # --- presets ---
+    # These are descriptive preset personalities, not trade quotas.
     if [[ "$preset" == "baseline" ]]; then
       export HOODRUNNER_STRATEGY="${HOODRUNNER_STRATEGY:-baseline}"
       export HOODRUNNER_TRADE_ALL="${HOODRUNNER_TRADE_ALL:-1}"
-      export HOODRUNNER_ENTER_CONF="${HOODRUNNER_ENTER_CONF:-0.46}"
+      export HOODRUNNER_ENTER_CONF="${HOODRUNNER_ENTER_CONF:-0.45}"
       export HOODRUNNER_EXIT_CONF="${HOODRUNNER_EXIT_CONF:-0.48}"
-      export HOODRUNNER_MIN_HOLD_SECS="${HOODRUNNER_MIN_HOLD_SECS:-20}"
-      export HOODRUNNER_MIN_INTENT_INTERVAL_SECS="${HOODRUNNER_MIN_INTENT_INTERVAL_SECS:-3}"
-      export HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS="${HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS:-20}"
-      export HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS="${HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS:-5}"
+      export HOODRUNNER_MIN_HOLD_SECS="${HOODRUNNER_MIN_HOLD_SECS:-15}"
+      export HOODRUNNER_MIN_INTENT_INTERVAL_SECS="${HOODRUNNER_MIN_INTENT_INTERVAL_SECS:-2}"
+      export HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS="${HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS:-12}"
+      export HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS="${HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS:-4}"
     fi
 
     if [[ "$preset" == "throughput" ]]; then
@@ -103,12 +197,12 @@ run_one() {
     if [[ "$preset" == "conservative" ]]; then
       export HOODRUNNER_STRATEGY="${HOODRUNNER_STRATEGY:-baseline}"
       export HOODRUNNER_TRADE_ALL="${HOODRUNNER_TRADE_ALL:-1}"
-      export HOODRUNNER_ENTER_CONF="${HOODRUNNER_ENTER_CONF:-0.49}"
+      export HOODRUNNER_ENTER_CONF="${HOODRUNNER_ENTER_CONF:-0.47}"
       export HOODRUNNER_EXIT_CONF="${HOODRUNNER_EXIT_CONF:-0.44}"
-      export HOODRUNNER_MIN_HOLD_SECS="${HOODRUNNER_MIN_HOLD_SECS:-30}"
-      export HOODRUNNER_MIN_INTENT_INTERVAL_SECS="${HOODRUNNER_MIN_INTENT_INTERVAL_SECS:-5}"
-      export HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS="${HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS:-30}"
-      export HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS="${HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS:-10}"
+      export HOODRUNNER_MIN_HOLD_SECS="${HOODRUNNER_MIN_HOLD_SECS:-18}"
+      export HOODRUNNER_MIN_INTENT_INTERVAL_SECS="${HOODRUNNER_MIN_INTENT_INTERVAL_SECS:-3}"
+      export HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS="${HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS:-14}"
+      export HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS="${HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS:-6}"
     fi
 
     echo "Config:"
@@ -121,6 +215,7 @@ run_one() {
     if [[ -n "$INPUT" ]]; then
       if [[ -n "$MAX_TICKS" ]]; then
         bash scripts/dev_run_cli_paper.sh \
+          --label "${bench}:${preset}" \
           --input "$INPUT" \
           --journal "$journal" \
           --post-ticks "$POST_TICKS" \
@@ -128,6 +223,7 @@ run_one() {
           --snapshot-every-tick "$SNAPSHOT_EVERY_TICK"
       else
         bash scripts/dev_run_cli_paper.sh \
+          --label "${bench}:${preset}" \
           --input "$INPUT" \
           --journal "$journal" \
           --post-ticks "$POST_TICKS" \
@@ -136,6 +232,7 @@ run_one() {
     else
       if [[ -n "$TICKS" ]]; then
         bash scripts/dev_run_cli_paper.sh \
+          --label "${bench}:${preset}" \
           --journal "$journal" \
           --symbol "$SYMBOL" \
           --timeframe "$TF" \
@@ -143,10 +240,11 @@ run_one() {
           --snapshot-every-tick "$SNAPSHOT_EVERY_TICK"
       else
         bash scripts/dev_run_cli_paper.sh \
+          --label "${bench}:${preset}" \
           --journal "$journal" \
           --symbol "$SYMBOL" \
           --timeframe "$TF" \
-          --secs "$SECS" \
+          --secs "$secs" \
           --snapshot-every-tick "$SNAPSHOT_EVERY_TICK"
       fi
     fi
@@ -165,55 +263,173 @@ run_one() {
   echo "  HOODRUNNER_REPLAY=$journal cargo run -p hr-gui"
 }
 
-run_one "baseline"
-run_one "throughput"
-run_one "conservative"
-
-echo
-echo "========================================"
-echo "COMPARE (from report outputs)"
-echo "========================================"
-
-extract() {
+extract_exact_key() {
   local file="$1"
   local key="$2"
-  grep "^${key}=" "$file" | head -n 1 | cut -d= -f2-
+  awk -v key="$key" '
+    index($0, key "=") == 1 {
+      print substr($0, length(key) + 2)
+      exit
+    }
+  ' "$file"
 }
 
-extract_pf() {
+extract_token_key() {
   local file="$1"
-  grep "^win_rate=" "$file" | awk '{for(i=1;i<=NF;i++){if($i ~ /^profit_factor=/){split($i,a,"=");print a[2];}}}'
+  local key="$2"
+  awk -v key="$key" '
+    {
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ ("^" key "=")) {
+          sub("^" key "=", "", $i)
+          print $i
+          exit
+        }
+      }
+    }
+  ' "$file"
 }
 
-extract_dd() {
+metric_or_fallback() {
   local file="$1"
-  grep "^win_rate=" "$file" | awk '{for(i=1;i<=NF;i++){if($i ~ /^max_drawdown=/){split($i,a,"=");print a[2];}}}'
+  local primary_key="$2"
+  local fallback_key="$3"
+  local value
+
+  value="$(extract_exact_key "$file" "$primary_key" || true)"
+  if [[ -n "$value" ]]; then
+    printf "%s" "$value"
+    return 0
+  fi
+
+  value="$(extract_token_key "$file" "$fallback_key" || true)"
+  if [[ -n "$value" ]]; then
+    printf "%s" "$value"
+    return 0
+  fi
+
+  printf "%s" "-"
 }
 
-extract_rej_total() {
-  local file="$1"
-  grep "^rejects_total=" "$file" | awk '{for(i=1;i<=NF;i++){if($i ~ /^rejects_total=/){split($i,a,"=");print a[2];}}}'
+render_compare_table() {
+  local bench="$1"
+  local secs="$2"
+
+  echo
+  echo "========================================"
+  echo "COMPARE ($bench, secs=$secs)"
+  echo "========================================"
+  printf "%-13s %-12s %-12s %-12s %-10s %-10s %-10s\n" \
+    "preset" "trades_closed" "realized_pnl" "profit_factor" "max_dd" "rejects" "cd_secs"
+
+  for preset in baseline throughput conservative; do
+    local rep="$OUTDIR/${ts}_${bench}_${preset}.report.txt"
+
+    local tc
+    local rp
+    local pf
+    local dd
+    local rj
+    local cd
+
+    tc="$(metric_or_fallback "$rep" "compare_trades_closed" "trades_closed")"
+    rp="$(metric_or_fallback "$rep" "compare_realized_pnl" "realized_pnl")"
+    pf="$(metric_or_fallback "$rep" "compare_profit_factor" "profit_factor")"
+    dd="$(metric_or_fallback "$rep" "compare_max_drawdown" "max_drawdown")"
+    rj="$(metric_or_fallback "$rep" "compare_rejects_total" "rejects_total")"
+    cd="$(metric_or_fallback "$rep" "compare_cooldown_merged_symbol_secs" "cooldown_merged_symbol_secs")"
+
+    printf "%-13s %-12s %-12s %-12s %-10s %-10s %-10s\n" \
+      "$preset" "$tc" "$rp" "$pf" "$dd" "$rj" "$cd"
+  done
 }
 
-extract_cd_merged() {
-  local file="$1"
-  grep "^cooldown_set_events=" "$file" | awk '{for(i=1;i<=NF;i++){if($i ~ /^cooldown_merged_symbol_secs=/){split($i,a,"=");print a[2];}}}'
+render_guardrails_table() {
+  local bench="$1"
+  local secs="$2"
+
+  echo
+  echo "========================================"
+  echo "STRUCTURAL GUARDRAILS ($bench, secs=$secs)"
+  echo "========================================"
+  printf "%-13s %-10s %-12s %-11s %-9s %-11s %-12s\n" \
+    "preset" "activity" "open_pos_end" "reject_free" "flat_end" "status" "note"
+
+  for preset in baseline throughput conservative; do
+    local rep="$OUTDIR/${ts}_${bench}_${preset}.report.txt"
+
+    local tc
+    local activity
+    local open_pos
+    local reject_free
+    local flat_end
+    local status
+    local note
+
+    tc="$(metric_or_fallback "$rep" "compare_trades_closed" "trades_closed")"
+    activity="$(metric_or_fallback "$rep" "compare_activity_band" "")"
+    if [[ "$activity" == "-" ]]; then
+      activity="$(activity_label "$tc")"
+    fi
+
+    open_pos="$(metric_or_fallback "$rep" "compare_open_positions_count" "")"
+    reject_free="$(metric_or_fallback "$rep" "compare_reject_free" "")"
+    flat_end="$(metric_or_fallback "$rep" "compare_end_state_flat" "")"
+
+    status="$(structural_status "$reject_free" "$flat_end")"
+
+    if [[ "$status" == "clean" ]]; then
+      note="good"
+    elif [[ "$status" == "open_end" ]]; then
+      note="inspect_end"
+    elif [[ "$status" == "reject_noise" ]]; then
+      note="inspect_rejects"
+    else
+      note="-"
+    fi
+
+    printf "%-13s %-10s %-12s %-11s %-9s %-11s %-12s\n" \
+      "$preset" \
+      "$activity" \
+      "$open_pos" \
+      "$(yesno01 "$reject_free")" \
+      "$(yesno01 "$flat_end")" \
+      "$status" \
+      "$note"
+  done
 }
 
-printf "%-13s %-12s %-12s %-12s %-10s %-10s %-10s\n" "preset" "trades_closed" "realized_pnl" "profit_factor" "max_dd" "rejects" "cd_secs"
+run_suite() {
+  local bench="$1"
+  local secs
+  secs="$(bench_secs "$bench")"
 
-for preset in baseline throughput conservative; do
-  rep="$OUTDIR/${ts}_${preset}.report.txt"
+  run_one "$bench" "baseline" "$secs"
+  run_one "$bench" "throughput" "$secs"
+  run_one "$bench" "conservative" "$secs"
 
-  tc="$(extract "$rep" "trades_closed")"
-  rp="$(extract "$rep" "realized_pnl")"
-  pf="$(extract_pf "$rep")"
-  dd="$(extract_dd "$rep")"
-  rj="$(extract_rej_total "$rep")"
-  cd="$(extract_cd_merged "$rep")"
+  render_compare_table "$bench" "$secs"
+  render_guardrails_table "$bench" "$secs"
+}
 
-  printf "%-13s %-12s %-12s %-12s %-10s %-10s %-10s\n" "$preset" "$tc" "$rp" "$pf" "$dd" "$rj" "$cd"
-done
+case "$BENCH" in
+  smoke)
+    run_suite "smoke"
+    ;;
+  compare)
+    run_suite "compare"
+    ;;
+  both)
+    run_suite "smoke"
+    echo
+    run_suite "compare"
+    ;;
+  *)
+    echo "Unknown bench: $BENCH"
+    echo "Expected one of: smoke | compare | both"
+    exit 2
+    ;;
+esac
 
 echo
 echo "Artifacts saved under: $OUTDIR"

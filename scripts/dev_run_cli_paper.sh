@@ -8,9 +8,13 @@ set -euo pipefail
 #
 # Replay-driven paper (deterministic from captured candles):
 #   bash scripts/dev_run_cli_paper.sh --input ./data/session_dense.jsonl
+#
+# With a label for outer harnesses:
+#   bash scripts/dev_run_cli_paper.sh --label smoke:baseline
 
 JOURNAL="${JOURNAL:-./data/paper_session.jsonl}"
 INPUT=""
+RUN_LABEL="${RUN_LABEL:-}"
 SYMBOL="${SYMBOL:-SOL-USD}"
 TF="${TF:-5m}"
 SECS="${SECS:-60}"
@@ -22,6 +26,10 @@ SNAPSHOT_EVERY_TICK="${SNAPSHOT_EVERY_TICK:-1}"
 # parse simple flags
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --label)
+      RUN_LABEL="${2:-}"
+      shift 2
+      ;;
     --input)
       INPUT="${2:-}"
       shift 2
@@ -67,6 +75,32 @@ done
 
 # Keep the engine-side env knob in sync for both synthetic and replay-driven runs.
 export HOODRUNNER_SNAPSHOT_EVERY_TICK="$SNAPSHOT_EVERY_TICK"
+
+echo "----------------------------------------"
+if [[ -n "$RUN_LABEL" ]]; then
+  echo "Run label: $RUN_LABEL"
+fi
+echo "Journal:   $JOURNAL"
+echo "Snapshot every tick: $SNAPSHOT_EVERY_TICK"
+
+if [[ -n "$INPUT" ]]; then
+  echo "Mode:      replay-driven paper"
+  echo "Input:     $INPUT"
+  echo "Post ticks: $POST_TICKS"
+  if [[ -n "$MAX_TICKS" ]]; then
+    echo "Max ticks: $MAX_TICKS"
+  fi
+else
+  echo "Mode:      synthetic paper"
+  echo "Symbol:    $SYMBOL"
+  echo "Timeframe: $TF"
+  if [[ -n "$TICKS" ]]; then
+    echo "Ticks:     $TICKS"
+  else
+    echo "Secs:      $SECS"
+  fi
+fi
+echo "----------------------------------------"
 
 if [[ -n "$INPUT" ]]; then
   # Replay-driven paper (uses candle-driven engine).

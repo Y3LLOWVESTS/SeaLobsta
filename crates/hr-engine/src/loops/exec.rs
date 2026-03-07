@@ -1,16 +1,16 @@
 // crates/hr-engine/src/loops/exec.rs
 
 use crate::state::{EngineState, IntentKind};
-use hr_bus::EngineEvent;
-use hr_core::*;
-use hr_store::schema::JournalRecord;
-
-// Broker seam (SIM)
 use hr_broker::{Broker, BrokerCaps};
 use hr_broker_paper::{PaperBroker, PaperCtx};
-
-// Exec policy seam
+use hr_bus::EngineEvent;
+use hr_core::*;
 use hr_exec::{build_plan, ExecContext, ExecIntent, ExecIntentKind, ExecSettings};
+use hr_store::schema::JournalRecord;
+
+const ENTRY_QTY_EPS: f64 = 1e-12;
+const ENTRY_MIN_NOTIONAL_BUFFER_BPS: f64 = 25.0;
+const ENTRY_MIN_NOTIONAL_BUFFER_ABS: f64 = 1e-9;
 
 pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
     let mut broker = PaperBroker::new();
@@ -121,7 +121,11 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
     }
 }
 
-fn execute_intent_if_approved(state: &mut EngineState, bus: &hr_bus::Bus, broker: &mut PaperBroker) {
+fn execute_intent_if_approved(
+    state: &mut EngineState,
+    bus: &hr_bus::Bus,
+    broker: &mut PaperBroker,
+) {
     let Some(pi) = state.pending_intent.clone() else {
         return;
     };
@@ -234,6 +238,15 @@ fn execute_intent_if_approved(state: &mut EngineState, bus: &hr_bus::Bus, broker
             plan.exec_reason.clone(),
         );
 
+        if let Some(adj) = extract_close_below_min(&plan.exec_reason) {
+            bus.publish_event(EngineEvent::Log(LogEntry {
+                epoch_secs: state.now_epoch_secs(),
+                level: LogLevel::Trace,
+                symbol: Some(sym.clone()),
+                message: format!("Exec close-only exception: {adj}"),
+            }));
+        }
+
         // Stamp entry time for min-hold gate
         if matches!(pi.kind, IntentKind::EnterLong) {
             state
@@ -344,30 +357,18 @@ fn compute_entry_qty_override(
         return None;
     }
 
-    // Respect broker min_qty/min_notional when present
-    if let Some(minq) = caps.min_qty {
-        if minq.is_finite() && minq > 0.0 {
-            qty = qty.max(minq);
-        }
-    }
-    if let Some(minn) = caps.min_notional {
-        if minn.is_finite() && minn > 0.0 {
-            let qmin = minn / mark;
-            if qmin.is_finite() && qmin > 0.0 {
-                qty = qty.max(qmin);
-            }
+    // Quantize ordinary sizing down first.
+    qty = quantize_qty_down(qty, caps);
+
+    // Then guarantee that the final override is still tradeable after precision.
+    // This intentionally allows venue minima to slightly exceed the notional cap.
+    if let Some(required) = min_tradeable_qty_buffered(mark, caps) {
+        if qty + ENTRY_QTY_EPS < required {
+            qty = required;
         }
     }
 
-    // Floor to broker precision so strict precision won't reject.
-    if let Some(p) = caps.qty_precision {
-        let factor = 10_f64.powi((p.min(12)) as i32);
-        if factor.is_finite() && factor > 0.0 {
-            qty = (qty * factor).floor() / factor;
-        }
-    }
-
-    if qty <= 0.0 {
+    if qty <= ENTRY_QTY_EPS {
         None
     } else {
         Some(qty)
@@ -385,6 +386,67 @@ fn account_equity_estimate(state: &EngineState) -> f64 {
     eq
 }
 
+fn quantize_qty_down(qty: f64, caps: &BrokerCaps) -> f64 {
+    let Some(p) = caps.qty_precision else {
+        return qty;
+    };
+
+    let factor = 10_f64.powi((p.min(12)) as i32);
+    if !factor.is_finite() || factor <= 0.0 {
+        return qty;
+    }
+
+    (qty * factor).floor() / factor
+}
+
+fn quantize_qty_up(qty: f64, caps: &BrokerCaps) -> f64 {
+    let Some(p) = caps.qty_precision else {
+        return qty;
+    };
+
+    let factor = 10_f64.powi((p.min(12)) as i32);
+    if !factor.is_finite() || factor <= 0.0 {
+        return qty;
+    }
+
+    (qty * factor).ceil() / factor
+}
+
+fn buffered_min_notional(minn: f64) -> f64 {
+    if !minn.is_finite() || minn <= 0.0 {
+        return minn;
+    }
+
+    (minn * (1.0 + (ENTRY_MIN_NOTIONAL_BUFFER_BPS / 10_000.0)))
+        + ENTRY_MIN_NOTIONAL_BUFFER_ABS
+}
+
+fn min_tradeable_qty_buffered(mark: f64, caps: &BrokerCaps) -> Option<f64> {
+    if !mark.is_finite() || mark <= 0.0 {
+        return None;
+    }
+
+    let mut qty = 0.0_f64;
+
+    if let Some(minq) = caps.min_qty {
+        if minq.is_finite() && minq > 0.0 {
+            qty = qty.max(minq);
+        }
+    }
+
+    if let Some(minn) = caps.min_notional {
+        if minn.is_finite() && minn > 0.0 {
+            qty = qty.max(buffered_min_notional(minn) / mark);
+        }
+    }
+
+    if qty <= 0.0 || !qty.is_finite() {
+        None
+    } else {
+        Some(quantize_qty_up(qty, caps))
+    }
+}
+
 fn env_bool(k: &str) -> bool {
     std::env::var(k)
         .ok()
@@ -400,7 +462,9 @@ fn env_bool(k: &str) -> bool {
 }
 
 fn env_f64(k: &str) -> Option<f64> {
-    std::env::var(k).ok().and_then(|s| s.trim().parse::<f64>().ok())
+    std::env::var(k)
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
 }
 
 fn emit_exec_planned(
@@ -464,6 +528,18 @@ fn extract_qty_src(exec_reason: &str) -> Option<String> {
         None
     } else {
         Some(v.to_string())
+    }
+}
+
+fn extract_close_below_min(exec_reason: &str) -> Option<&'static str> {
+    if exec_reason.contains("qty_adj=close_below_min_qty_notional") {
+        Some("close_below_min_qty_notional")
+    } else if exec_reason.contains("qty_adj=close_below_min_notional") {
+        Some("close_below_min_notional")
+    } else if exec_reason.contains("qty_adj=close_below_min_qty") {
+        Some("close_below_min_qty")
+    } else {
+        None
     }
 }
 

@@ -11,7 +11,21 @@ use tokio::sync::broadcast;
 thread_local! {
     /// Minimal event tap used only by the persist loop so we can journal a filtered
     /// subset of Log events without changing EngineState / Bus wiring yet.
+    ///
+    /// IMPORTANT:
+    /// We explicitly (re)prepare this at engine start so selected logs are visible
+    /// from tick 0 instead of subscribing too late on the first persist call.
     static EVENT_TAP: RefCell<Option<broadcast::Receiver<EngineEvent>>> = RefCell::new(None);
+}
+
+/// Prepare/reset the persist tap for a fresh engine run.
+///
+/// Call this before the engine publishes its initial events so the selected-log
+/// tap sees tick-0 activity.
+pub fn prepare(bus: &hr_bus::Bus) {
+    EVENT_TAP.with(|slot| {
+        *slot.borrow_mut() = Some(bus.subscribe_events());
+    });
 }
 
 fn sig_debug<T: std::fmt::Debug>(v: &T) -> u64 {
@@ -243,7 +257,7 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
         })));
     }
 
-    let _ = j.flush();
+    let _ = j.flush_and_sync();
 
     bus.publish_event(EngineEvent::Log(LogEntry {
         epoch_secs: state.now_epoch_secs(),

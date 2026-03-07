@@ -82,17 +82,19 @@ pub fn replay_to_bus(
             publish_log(
                 bus,
                 LogLevel::Error,
-                format!("Replay: failed to open/read jsonl path='{}': {}", path_ref.display(), e),
+                format!(
+                    "Replay: failed to open/read jsonl path='{}': {}",
+                    path_ref.display(),
+                    e
+                ),
             );
             return Err(e);
         }
     };
 
     for rec in it {
-        stats.records += 1;
-
         if let Some(max) = opts.max_records {
-            if stats.records > max {
+            if stats.records >= max {
                 publish_log(
                     bus,
                     LogLevel::Info,
@@ -104,6 +106,8 @@ pub fn replay_to_bus(
                 break;
             }
         }
+
+        stats.records += 1;
 
         match rec {
             JournalRecord::Candle(_) => {
