@@ -334,6 +334,19 @@ fn classify_structural_status(reject_free: bool, end_state_flat: bool) -> &'stat
     }
 }
 
+fn is_rank_eligible(structural_status: &str) -> bool {
+    structural_status == "clean"
+}
+
+fn ranking_note(structural_status: &str) -> &'static str {
+    match structural_status {
+        "clean" => "qualified",
+        "open_end" => "disqualified_open_end",
+        "reject_noise" => "disqualified_reject_noise",
+        _ => "unknown",
+    }
+}
+
 fn merge_intervals(mut v: Vec<(u64, u64)>) -> (u64, Vec<(u64, u64)>) {
     if v.is_empty() {
         return (0, Vec::new());
@@ -712,6 +725,8 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
     let end_state_flat = open_positions_count == 0;
     let activity = activity_band(n_trades);
     let structural_status = classify_structural_status(reject_free, end_state_flat);
+    let rank_eligible = is_rank_eligible(structural_status);
+    let rank_note = ranking_note(structural_status);
 
     let run_span_secs = match (span_lo, span_hi) {
         (Some(a), Some(b)) if b >= a => b - a,
@@ -791,9 +806,14 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
     );
     println!("compare_reject_free={}", if reject_free { 1 } else { 0 });
     println!("compare_structural_status={}", structural_status);
+    println!(
+        "compare_rank_eligible={}",
+        if rank_eligible { 1 } else { 0 }
+    );
+    println!("compare_rank_note={}", rank_note);
 
     println!(
-        "assessment activity_band={} reject_free={} end_state_flat={} reject_signals_total={} open_positions_count={} dust_open_positions_ignored={} close_exceptions_total={} structural_status={}",
+        "assessment activity_band={} reject_free={} end_state_flat={} reject_signals_total={} open_positions_count={} dust_open_positions_ignored={} close_exceptions_total={} structural_status={} rank_eligible={}",
         activity,
         yes_no(reject_free),
         yes_no(end_state_flat),
@@ -801,7 +821,8 @@ pub fn report(input: String, blotter: bool) -> anyhow::Result<()> {
         open_positions_count,
         dust_open_positions_ignored,
         close_diag.total,
-        structural_status
+        structural_status,
+        yes_no(rank_eligible)
     );
 
     if !sym_stats.is_empty() {
@@ -962,5 +983,19 @@ mod tests {
         assert_eq!(classify_structural_status(true, false), "open_end");
         assert_eq!(classify_structural_status(false, true), "reject_noise");
         assert_eq!(classify_structural_status(false, false), "reject_noise");
+    }
+
+    #[test]
+    fn rank_eligibility_is_clean_only() {
+        assert!(is_rank_eligible("clean"));
+        assert!(!is_rank_eligible("open_end"));
+        assert!(!is_rank_eligible("reject_noise"));
+    }
+
+    #[test]
+    fn ranking_note_matches_status() {
+        assert_eq!(ranking_note("clean"), "qualified");
+        assert_eq!(ranking_note("open_end"), "disqualified_open_end");
+        assert_eq!(ranking_note("reject_noise"), "disqualified_reject_noise");
     }
 }

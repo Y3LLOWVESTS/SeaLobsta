@@ -23,6 +23,10 @@ POST_TICKS="${POST_TICKS:-60}"
 MAX_TICKS="${MAX_TICKS:-}"
 SNAPSHOT_EVERY_TICK="${SNAPSHOT_EVERY_TICK:-1}"
 
+# Synthetic-paper finalize policy
+PAPER_FINALIZE="${PAPER_FINALIZE:-1}"
+DRAIN_SECS="${DRAIN_SECS:-12}"
+
 # parse simple flags
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -72,6 +76,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --snapshot-every-tick)
       SNAPSHOT_EVERY_TICK="${2:-$SNAPSHOT_EVERY_TICK}"
+      shift 2
+      ;;
+    --paper-finalize)
+      PAPER_FINALIZE="${2:-$PAPER_FINALIZE}"
+      shift 2
+      ;;
+    --drain-secs)
+      DRAIN_SECS="${2:-$DRAIN_SECS}"
       shift 2
       ;;
     *)
@@ -150,6 +162,31 @@ structural_status() {
   fi
 }
 
+rank_note_for_status() {
+  local status="${1:-}"
+  case "$status" in
+    clean) printf "%s" "qualified" ;;
+    open_end) printf "%s" "disqualified_open_end" ;;
+    reject_noise) printf "%s" "disqualified_reject_noise" ;;
+    *) printf "%s" "-" ;;
+  esac
+}
+
+derive_rank_ok_from_status() {
+  local status="${1:-}"
+  if [[ "$status" == "clean" ]]; then
+    printf "%s" "1"
+  else
+    printf "%s" "0"
+  fi
+}
+
+float_gt() {
+  local a="${1:-}"
+  local b="${2:-}"
+  awk -v a="$a" -v b="$b" 'BEGIN { exit !(a > b) }'
+}
+
 run_one() {
   local bench="$1"
   local preset="$2"
@@ -169,6 +206,8 @@ run_one() {
 
   (
     export SNAPSHOT_EVERY_TICK="$SNAPSHOT_EVERY_TICK"
+    export HOODRUNNER_PAPER_FINALIZE="$PAPER_FINALIZE"
+    export HOODRUNNER_PAPER_DRAIN_SECS="$DRAIN_SECS"
 
     # --- presets ---
     # These are descriptive preset personalities, not trade quotas.
@@ -210,6 +249,7 @@ run_one() {
     echo "  enter_conf=$HOODRUNNER_ENTER_CONF exit_conf=$HOODRUNNER_EXIT_CONF"
     echo "  min_hold=$HOODRUNNER_MIN_HOLD_SECS min_intent_interval=$HOODRUNNER_MIN_INTENT_INTERVAL_SECS"
     echo "  cooldown_exit=$HOODRUNNER_COOLDOWN_AFTER_EXIT_SECS cooldown_reject=$HOODRUNNER_COOLDOWN_AFTER_REJECT_SECS"
+    echo "  finalize_at_end=$HOODRUNNER_PAPER_FINALIZE drain_secs=$HOODRUNNER_PAPER_DRAIN_SECS"
 
     # --- run paper ---
     if [[ -n "$INPUT" ]]; then
@@ -302,10 +342,12 @@ metric_or_fallback() {
     return 0
   fi
 
-  value="$(extract_token_key "$file" "$fallback_key" || true)"
-  if [[ -n "$value" ]]; then
-    printf "%s" "$value"
-    return 0
+  if [[ -n "$fallback_key" ]]; then
+    value="$(extract_token_key "$file" "$fallback_key" || true)"
+    if [[ -n "$value" ]]; then
+      printf "%s" "$value"
+      return 0
+    fi
   fi
 
   printf "%s" "-"
@@ -399,6 +441,77 @@ render_guardrails_table() {
   done
 }
 
+render_qualified_ranking() {
+  local bench="$1"
+  local secs="$2"
+
+  echo
+  echo "========================================"
+  echo "QUALIFIED RANKING ($bench, secs=$secs)"
+  echo "========================================"
+  printf "%-13s %-9s %-11s %-14s %-28s\n" \
+    "preset" "rank_ok" "status" "total_pnl_est" "note"
+
+  local best_preset=""
+  local best_total=""
+
+  for preset in baseline throughput conservative; do
+    local rep="$OUTDIR/${ts}_${bench}_${preset}.report.txt"
+
+    local status
+    local rank_ok
+    local total
+    local note
+
+    status="$(metric_or_fallback "$rep" "compare_structural_status" "")"
+    if [[ "$status" == "-" ]]; then
+      local reject_free
+      local flat_end
+      reject_free="$(metric_or_fallback "$rep" "compare_reject_free" "")"
+      flat_end="$(metric_or_fallback "$rep" "compare_end_state_flat" "")"
+      status="$(structural_status "$reject_free" "$flat_end")"
+    fi
+
+    rank_ok="$(metric_or_fallback "$rep" "compare_rank_eligible" "")"
+    if [[ "$rank_ok" == "-" ]]; then
+      rank_ok="$(derive_rank_ok_from_status "$status")"
+    fi
+
+    total="$(metric_or_fallback "$rep" "compare_total_pnl_est" "total_pnl_est")"
+
+    note="$(metric_or_fallback "$rep" "compare_rank_note" "")"
+    if [[ "$note" == "-" ]]; then
+      note="$(rank_note_for_status "$status")"
+    fi
+
+    printf "%-13s %-9s %-11s %-14s %-28s\n" \
+      "$preset" \
+      "$(yesno01 "$rank_ok")" \
+      "$status" \
+      "$total" \
+      "$note"
+
+    if [[ "$rank_ok" == "1" && "$total" != "-" ]]; then
+      if [[ -z "$best_preset" ]]; then
+        best_preset="$preset"
+        best_total="$total"
+      else
+        if float_gt "$total" "$best_total"; then
+          best_preset="$preset"
+          best_total="$total"
+        fi
+      fi
+    fi
+  done
+
+  echo
+  if [[ -n "$best_preset" ]]; then
+    echo "qualified_winner=$best_preset total_pnl_est=$best_total"
+  else
+    echo "qualified_winner=(none)"
+  fi
+}
+
 run_suite() {
   local bench="$1"
   local secs
@@ -410,6 +523,7 @@ run_suite() {
 
   render_compare_table "$bench" "$secs"
   render_guardrails_table "$bench" "$secs"
+  render_qualified_ranking "$bench" "$secs"
 }
 
 case "$BENCH" in

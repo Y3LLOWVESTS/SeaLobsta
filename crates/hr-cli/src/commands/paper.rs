@@ -1,5 +1,3 @@
-// crates/hr-cli/src/commands/paper.rs
-
 use anyhow::{bail, Context};
 use hr_bus::Bus;
 use hr_engine::{BacktestOptions, BacktestStats};
@@ -9,6 +7,8 @@ use std::path::Path;
 use crate::commands::run;
 
 const SNAPSHOT_ENV: &str = "HOODRUNNER_SNAPSHOT_EVERY_TICK";
+const PAPER_FINALIZE_ENV: &str = "HOODRUNNER_PAPER_FINALIZE";
+const PAPER_DRAIN_SECS_ENV: &str = "HOODRUNNER_PAPER_DRAIN_SECS";
 
 struct EnvGuard {
     key: &'static str,
@@ -35,6 +35,24 @@ impl Drop for EnvGuard {
         } else {
             std::env::remove_var(self.key);
         }
+    }
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    match std::env::var(key) {
+        Ok(v) => v.trim().parse::<u64>().unwrap_or(default),
+        Err(_) => default,
     }
 }
 
@@ -198,15 +216,37 @@ pub fn paper(
         EnvGuard::set_or_unset(SNAPSHOT_ENV, None)
     };
 
+    let finalize_opts = run::RunFinalizeOptions {
+        flatten_at_end: env_bool(PAPER_FINALIZE_ENV, true),
+        drain_secs: env_u64(PAPER_DRAIN_SECS_ENV, 12),
+    };
+
+    println!(
+        "hr-cli: paper(synth) finalize_at_end={} drain_secs={}",
+        finalize_opts.flatten_at_end, finalize_opts.drain_secs
+    );
+
     // Reuse the existing headless runner, but ensure we always journal.
     if let Some(n) = ticks {
-        run::run_headless_ticks(Some(journal.clone()), symbol, timeframe, n)?;
+        run::run_headless_ticks_with_options(
+            Some(journal.clone()),
+            symbol,
+            timeframe,
+            n,
+            finalize_opts,
+        )?;
         println!(
             "Paper run complete (synthetic, ticks={}, snapshot_every_tick={}).",
             n, snapshot_every_tick
         );
     } else {
-        run::run_headless(Some(journal.clone()), symbol, timeframe, secs)?;
+        run::run_headless_with_options(
+            Some(journal.clone()),
+            symbol,
+            timeframe,
+            secs,
+            finalize_opts,
+        )?;
         println!(
             "Paper run complete (synthetic, secs={}, snapshot_every_tick={}).",
             secs, snapshot_every_tick
