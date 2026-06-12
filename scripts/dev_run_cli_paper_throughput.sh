@@ -12,8 +12,13 @@ set -euo pipefail
 #   JOURNAL=./data/throughput.jsonl
 #   SYMBOL=SOL-USD
 #   TF=5m
+#
+# New trade-frequency profile:
+#   HOODRUNNER_TRADE_FREQUENCY=low|medium|high
+# Default here is "high", but explicit per-knob env vars below still win.
 
 export HOODRUNNER_STRATEGY="${HOODRUNNER_STRATEGY:-regime_switch}"
+export HOODRUNNER_TRADE_FREQUENCY="${HOODRUNNER_TRADE_FREQUENCY:-high}"
 export HOODRUNNER_TRADE_ALL="${HOODRUNNER_TRADE_ALL:-1}"
 
 # Thresholds: tuned for current pattern confidence distributions.

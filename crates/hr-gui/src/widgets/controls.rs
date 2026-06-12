@@ -1,5 +1,3 @@
-// crates/hr-gui/src/widgets/controls.rs
-
 use crate::model::UiModel;
 use eframe::egui;
 use hr_bus::{Bus, EngineCommand};
@@ -122,36 +120,82 @@ pub fn symbol_picker(ui: &mut egui::Ui, bus: &Bus, m: &mut UiModel) {
     ui.label("Click a symbol:");
     ui.add_space(6.0);
 
+    if m.symbols.is_empty() {
+        if m.is_replay_mode() {
+            ui.monospace("Waiting for replay hydration…");
+        } else {
+            ui.monospace("No symbols yet…");
+        }
+    }
+
+    if m.is_replay_mode() {
+        ui.small("Replay badges: I=intent  A=action  P=plan  F=fills");
+        ui.add_space(4.0);
+    }
+
     let mut clicked_symbol: Option<String> = None;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         for sym in &m.symbols {
-            let s = m.symbol_status.get(sym);
+            let status = m.symbol_status.get(sym);
+            let detail = m.pattern_detail_by_symbol.get(sym);
 
             // Watchlist indicator: [OL] means this symbol's latest PatternTop includes structured overlays.
-            let has_ol = m
-                .pattern_detail_by_symbol
-                .get(sym)
-                .map(|d| !d.overlays.is_empty())
-                .unwrap_or(false);
+            let has_ol = detail.map(|d| !d.overlays.is_empty()).unwrap_or(false);
             let ol_tag = if has_ol { " [OL]" } else { "" };
 
-            let label = if let Some(st) = s {
+            let replay_badges = if m.is_replay_mode() {
+                m.replay_badges_for(sym)
+            } else {
+                String::new()
+            };
+
+            let sym_label = if replay_badges.is_empty() {
+                sym.clone()
+            } else {
+                format!("{sym} [{replay_badges}]")
+            };
+
+            let label = if let Some(st) = status {
                 format!(
                     "{} | {}{} | {} | {:.2} ({})",
-                    sym,
+                    sym_label,
                     st.top_pattern,
                     ol_tag,
                     st.regime.label(),
                     st.confidence,
                     st.timeframe.label()
                 )
+            } else if let Some(d) = detail {
+                format!(
+                    "{} | {}{} | {} | {:.2} ({})",
+                    sym_label,
+                    d.name,
+                    ol_tag,
+                    d.bias.label(),
+                    d.confidence,
+                    d.timeframe.label()
+                )
+            } else if m.has_replay_candles_for(sym) {
+                format!(
+                    "{} | replay candles | {} bars",
+                    sym_label,
+                    m.replay_base_candle_count_for(sym)
+                )
             } else {
-                format!("{sym} | …")
+                format!("{sym_label} | …")
             };
 
             let selected = *sym == m.selected_symbol;
-            if ui.selectable_label(selected, label).clicked() {
+            let mut resp = ui.selectable_label(selected, label);
+
+            if m.is_replay_mode() && !replay_badges.is_empty() {
+                resp = resp.on_hover_text(
+                    "Replay badges:\nI = intent captured\nA = action captured\nP = exec plan captured\nF = fills captured",
+                );
+            }
+
+            if resp.clicked() {
                 clicked_symbol = Some(sym.clone());
             }
         }

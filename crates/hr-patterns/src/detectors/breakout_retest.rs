@@ -1,5 +1,3 @@
-// crates/hr-patterns/src/detectors/breakout_retest.rs
-
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
 use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
@@ -59,6 +57,9 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
             let inv_v = r - 0.60 * atr;
             let tgt_v = r + 2.00 * atr;
+            let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+            let cone_lo = last.close + 1.65 * atr;
+            let cone_hi = last.close + 2.35 * atr;
 
             let mut why = Vec::new();
             why.push(WhyPoint {
@@ -76,7 +77,20 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             });
             why.push(WhyPoint {
                 short: "Band".to_string(),
-                detail: format!("retest_band=[{:.4}..{:.4}]", r - 0.05 * atr, r + 0.25 * atr),
+                detail: format!(
+                    "retest_band=[{:.4}..{:.4}]",
+                    r - 0.05 * atr,
+                    r + 0.25 * atr
+                ),
+                weight: 0.08,
+            });
+            why.push(WhyPoint {
+                short: "Cone".to_string(),
+                detail: format!(
+                    "target cone {:.4}..{:.4}",
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi)
+                ),
                 weight: 0.08,
             });
             why.append(&mut why_extra);
@@ -92,29 +106,38 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             );
 
             det.overlays = vec![
-                PatternOverlay::HLine {
-                    kind: PatternOverlayKind::Level,
-                    label: format!("LVL {:.4}", r),
-                    price: r,
-                },
-                PatternOverlay::Zone {
-                    kind: PatternOverlayKind::Guide,
-                    label: "RETEST".to_string(),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("LVL {:.4}", r), r),
+                PatternOverlay::zone(
+                    PatternOverlayKind::Guide,
+                    "RETEST".to_string(),
                     t0,
                     t1,
-                    lo: r - 0.05 * atr,
-                    hi: r + 0.25 * atr,
-                },
-                PatternOverlay::HLine {
-                    kind: PatternOverlayKind::Invalidation,
-                    label: format!("INV {:.4}", inv_v),
-                    price: inv_v,
-                },
-                PatternOverlay::HLine {
-                    kind: PatternOverlayKind::Target,
-                    label: format!("TGT {:.4}", tgt_v),
-                    price: tgt_v,
-                },
+                    r - 0.05 * atr,
+                    r + 0.25 * atr,
+                ),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Invalidation,
+                    format!("INV {:.4}", inv_v),
+                    inv_v,
+                ),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Target,
+                    format!("TGT {:.4}", tgt_v),
+                    tgt_v,
+                ),
+                PatternOverlay::cone(
+                    PatternOverlayKind::Target,
+                    format!(
+                        "TGT CONE {:.4}..{:.4}",
+                        cone_lo.min(cone_hi),
+                        cone_lo.max(cone_hi)
+                    ),
+                    last.ts_epoch_secs,
+                    last.close,
+                    cone_t1,
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi),
+                ),
             ];
 
             return Some(det);
@@ -131,6 +154,9 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
             let inv_v = s + 0.60 * atr;
             let tgt_v = s - 2.00 * atr;
+            let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+            let cone_lo = last.close - 2.35 * atr;
+            let cone_hi = last.close - 1.65 * atr;
 
             let mut why = Vec::new();
             why.push(WhyPoint {
@@ -148,7 +174,20 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             });
             why.push(WhyPoint {
                 short: "Band".to_string(),
-                detail: format!("retest_band=[{:.4}..{:.4}]", s - 0.25 * atr, s + 0.05 * atr),
+                detail: format!(
+                    "retest_band=[{:.4}..{:.4}]",
+                    s - 0.25 * atr,
+                    s + 0.05 * atr
+                ),
+                weight: 0.08,
+            });
+            why.push(WhyPoint {
+                short: "Cone".to_string(),
+                detail: format!(
+                    "target cone {:.4}..{:.4}",
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi)
+                ),
                 weight: 0.08,
             });
             why.append(&mut why_extra);
@@ -164,29 +203,38 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             );
 
             det.overlays = vec![
-                PatternOverlay::HLine {
-                    kind: PatternOverlayKind::Level,
-                    label: format!("LVL {:.4}", s),
-                    price: s,
-                },
-                PatternOverlay::Zone {
-                    kind: PatternOverlayKind::Guide,
-                    label: "RETEST".to_string(),
+                PatternOverlay::hline(PatternOverlayKind::Level, format!("LVL {:.4}", s), s),
+                PatternOverlay::zone(
+                    PatternOverlayKind::Guide,
+                    "RETEST".to_string(),
                     t0,
                     t1,
-                    lo: s - 0.25 * atr,
-                    hi: s + 0.05 * atr,
-                },
-                PatternOverlay::HLine {
-                    kind: PatternOverlayKind::Invalidation,
-                    label: format!("INV {:.4}", inv_v),
-                    price: inv_v,
-                },
-                PatternOverlay::HLine {
-                    kind: PatternOverlayKind::Target,
-                    label: format!("TGT {:.4}", tgt_v),
-                    price: tgt_v,
-                },
+                    s - 0.25 * atr,
+                    s + 0.05 * atr,
+                ),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Invalidation,
+                    format!("INV {:.4}", inv_v),
+                    inv_v,
+                ),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Target,
+                    format!("TGT {:.4}", tgt_v),
+                    tgt_v,
+                ),
+                PatternOverlay::cone(
+                    PatternOverlayKind::Target,
+                    format!(
+                        "TGT CONE {:.4}..{:.4}",
+                        cone_lo.min(cone_hi),
+                        cone_lo.max(cone_hi)
+                    ),
+                    last.ts_epoch_secs,
+                    last.close,
+                    cone_t1,
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi),
+                ),
             ];
 
             return Some(det);

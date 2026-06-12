@@ -1,11 +1,9 @@
-// crates/hr-patterns/tests/detectors_golden.rs
-
 use hr_core::{Bias, Candle, PatternOverlay, PatternOverlayKind, Timeframe};
 use hr_features::FeatureSet;
 use hr_patterns::context::PatternContext;
 use hr_patterns::detectors::{
-    bb_squeeze, candlesticks, channel_wedge, double_top_bottom, inside_bar, range_rejection,
-    rsi_divergence, sweep_reclaim,
+    bb_squeeze, breakout_retest, candlesticks, channel_wedge, double_top_bottom, inside_bar,
+    range_rejection, rsi_divergence, sweep_reclaim, triangle,
 };
 
 fn make_candle(
@@ -51,6 +49,12 @@ fn has_segment(overlays: &[PatternOverlay]) -> bool {
     overlays
         .iter()
         .any(|ov| matches!(ov, PatternOverlay::Segment { .. }))
+}
+
+fn has_cone(overlays: &[PatternOverlay], kind: PatternOverlayKind) -> bool {
+    overlays
+        .iter()
+        .any(|ov| matches!(ov, PatternOverlay::Cone { kind: k, .. } if *k == kind))
 }
 
 #[test]
@@ -171,6 +175,143 @@ fn golden_range_rejection_high_emits_overlays() {
     assert!(has_hline(&det.overlays, PatternOverlayKind::Invalidation));
     assert!(has_hline(&det.overlays, PatternOverlayKind::Target));
     assert!(has_hline(&det.overlays, PatternOverlayKind::Level));
+    assert!(has_cone(&det.overlays, PatternOverlayKind::Target));
+}
+
+#[test]
+fn golden_breakout_retest_bullish_emits_cone() {
+    let sym = "TEST";
+    let tf = Timeframe::S15;
+    let mut ts = 0u64;
+    let mut candles: Vec<Candle> = Vec::new();
+
+    // Establish prior structure and a stable resistance around 100.
+    for i in 0..40 {
+        let close = 99.00 + ((i % 4) as f64 - 1.5) * 0.12;
+        if i == 8 {
+            candles.push(make_candle(sym, tf, ts, 99.10, 100.00, 98.70, 99.20));
+        } else if i == 13 {
+            candles.push(make_candle(sym, tf, ts, 99.00, 99.40, 97.80, 98.90));
+        } else {
+            candles.push(make_candle(
+                sym,
+                tf,
+                ts,
+                close - 0.10,
+                close + 0.35,
+                close - 0.35,
+                close,
+            ));
+        }
+        ts += tf.secs();
+    }
+
+    // prev2: still below breakout threshold
+    candles.push(make_candle(sym, tf, ts, 99.80, 100.00, 99.50, 99.95));
+    ts += tf.secs();
+
+    // prev1: breakout above prior resistance
+    candles.push(make_candle(sym, tf, ts, 100.00, 100.85, 99.95, 100.55));
+    ts += tf.secs();
+
+    // last: retest holds
+    candles.push(make_candle(sym, tf, ts, 100.50, 100.70, 100.10, 100.35));
+
+    let fs = FeatureSet::compute(sym, tf, &candles).expect("features compute");
+    let ctx = PatternContext::new(&candles, &fs);
+
+    let det = breakout_retest::detect(&ctx).expect("bullish breakout retest should trigger");
+    assert_eq!(det.name, "Breakout Retest");
+    assert_eq!(det.bias, Bias::Bullish);
+    assert!(det.confidence > 0.30);
+
+    assert!(has_zone(&det.overlays));
+    assert!(has_hline(&det.overlays, PatternOverlayKind::Level));
+    assert!(has_hline(&det.overlays, PatternOverlayKind::Invalidation));
+    assert!(has_hline(&det.overlays, PatternOverlayKind::Target));
+    assert!(has_cone(&det.overlays, PatternOverlayKind::Target));
+}
+
+#[test]
+fn golden_ascending_triangle_emits_cone() {
+    let sym = "TEST";
+    let tf = Timeframe::S15;
+    let mut ts = 0u64;
+    let mut candles: Vec<Candle> = Vec::new();
+
+    // Warmup
+    for i in 0..40 {
+        let close = 104.5 + if i % 2 == 0 { -0.25 } else { 0.25 };
+        candles.push(make_candle(
+            sym,
+            tf,
+            ts,
+            close - 0.10,
+            close + 0.35,
+            close - 0.35,
+            close,
+        ));
+        ts += tf.secs();
+    }
+
+    let mut push = |open: f64, high: f64, low: f64, close: f64, candles: &mut Vec<Candle>, ts: &mut u64| {
+        candles.push(make_candle(sym, tf, *ts, open, high, low, close));
+        *ts += tf.secs();
+    };
+
+    // Wave 1 -> pivot high 1, then pivot low 1
+    for i in 0..6 {
+        let close = 104.0 + i as f64 * 0.90;
+        push(close - 0.20, close + 0.40, close - 0.50, close, &mut candles, &mut ts);
+    }
+    push(109.4, 110.0, 108.8, 109.2, &mut candles, &mut ts); // high1
+    for i in 0..6 {
+        let close = 108.5 - i as f64 * 1.30;
+        push(close + 0.20, close + 0.50, close - 0.60, close, &mut candles, &mut ts);
+    }
+    push(100.8, 101.2, 100.0, 100.6, &mut candles, &mut ts); // low1
+
+    // Wave 2 -> pivot high 2, then pivot low 2
+    for i in 0..6 {
+        let close = 102.0 + i as f64 * 1.25;
+        push(close - 0.20, close + 0.40, close - 0.50, close, &mut candles, &mut ts);
+    }
+    push(109.3, 109.8, 108.9, 109.1, &mut candles, &mut ts); // high2
+    for i in 0..6 {
+        let close = 108.0 - i as f64 * 0.90;
+        push(close + 0.20, close + 0.40, close - 0.50, close, &mut candles, &mut ts);
+    }
+    push(103.5, 103.9, 103.1, 103.4, &mut candles, &mut ts); // low2
+
+    // Wave 3 -> pivot high 3, then pivot low 3
+    for i in 0..6 {
+        let close = 104.5 + i as f64 * 0.90;
+        push(close - 0.20, close + 0.35, close - 0.45, close, &mut candles, &mut ts);
+    }
+    push(109.5, 110.1, 109.0, 109.3, &mut candles, &mut ts); // high3
+    for i in 0..6 {
+        let close = 108.0 - i as f64 * 0.30;
+        push(close + 0.10, close + 0.35, close - 0.35, close, &mut candles, &mut ts);
+    }
+    push(106.8, 107.1, 106.4, 106.6, &mut candles, &mut ts); // low3
+
+    // Breakout
+    push(108.5, 109.8, 108.2, 109.4, &mut candles, &mut ts);
+    push(109.6, 111.4, 109.4, 111.1, &mut candles, &mut ts);
+
+    let fs = FeatureSet::compute(sym, tf, &candles).expect("features compute");
+    let ctx = PatternContext::new(&candles, &fs);
+
+    let det = triangle::detect(&ctx).expect("ascending triangle should trigger");
+    assert_eq!(det.name, "Ascending Triangle");
+    assert_eq!(det.bias, Bias::Bullish);
+    assert!(det.confidence > 0.25);
+
+    assert!(has_segment(&det.overlays));
+    assert!(has_hline(&det.overlays, PatternOverlayKind::Level));
+    assert!(has_hline(&det.overlays, PatternOverlayKind::Invalidation));
+    assert!(has_hline(&det.overlays, PatternOverlayKind::Target));
+    assert!(has_cone(&det.overlays, PatternOverlayKind::Target));
 }
 
 #[test]
@@ -284,6 +425,7 @@ fn golden_channel_wedge_breakout_emits_overlays() {
     assert!(has_zone(&det.overlays));
     assert!(has_hline(&det.overlays, PatternOverlayKind::Invalidation));
     assert!(has_hline(&det.overlays, PatternOverlayKind::Target));
+    assert!(has_cone(&det.overlays, PatternOverlayKind::Target));
     assert!(has_hline(&det.overlays, PatternOverlayKind::Level));
 }
 

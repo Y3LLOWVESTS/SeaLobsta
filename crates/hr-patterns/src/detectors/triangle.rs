@@ -129,6 +129,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
         let inv = res - 0.70 * atr;
         let tgt = close + 2.0 * atr;
+        let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+        let cone_lo = close + 1.65 * atr;
+        let cone_hi = close + 2.35 * atr;
+
+        why.push(WhyPoint {
+            short: "Cone".to_string(),
+            detail: format!(
+                "target cone {:.4}..{:.4}",
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi)
+            ),
+            weight: 0.08,
+        });
 
         let mut overlays = base_overlays.clone();
         overlays.push(PatternOverlay::hline(
@@ -140,6 +153,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             PatternOverlayKind::Target,
             format!("TGT {:.4}", tgt),
             tgt,
+        ));
+        overlays.push(PatternOverlay::cone(
+            PatternOverlayKind::Target,
+            format!(
+                "TGT CONE {:.4}..{:.4}",
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi)
+            ),
+            last.ts_epoch_secs,
+            close,
+            cone_t1,
+            cone_lo.min(cone_hi),
+            cone_lo.max(cone_hi),
         ));
 
         let mut det = Detection::from_raw(
@@ -173,6 +199,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
         let inv = sup + 0.70 * atr;
         let tgt = close - 2.0 * atr;
+        let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+        let cone_lo = close - 2.35 * atr;
+        let cone_hi = close - 1.65 * atr;
+
+        why.push(WhyPoint {
+            short: "Cone".to_string(),
+            detail: format!(
+                "target cone {:.4}..{:.4}",
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi)
+            ),
+            weight: 0.08,
+        });
 
         let mut overlays = base_overlays.clone();
         overlays.push(PatternOverlay::hline(
@@ -184,6 +223,19 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             PatternOverlayKind::Target,
             format!("TGT {:.4}", tgt),
             tgt,
+        ));
+        overlays.push(PatternOverlay::cone(
+            PatternOverlayKind::Target,
+            format!(
+                "TGT CONE {:.4}..{:.4}",
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi)
+            ),
+            last.ts_epoch_secs,
+            close,
+            cone_t1,
+            cone_lo.min(cone_hi),
+            cone_lo.max(cone_hi),
         ));
 
         let mut det = Detection::from_raw(
@@ -221,11 +273,32 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             weight: 0.16,
         });
 
-        let (inv, tgt) = if up_break {
-            (res - 0.70 * atr, close + 2.0 * atr)
+        let (inv, tgt, cone_lo, cone_hi) = if up_break {
+            (
+                res - 0.70 * atr,
+                close + 2.0 * atr,
+                close + 1.65 * atr,
+                close + 2.35 * atr,
+            )
         } else {
-            (sup + 0.70 * atr, close - 2.0 * atr)
+            (
+                sup + 0.70 * atr,
+                close - 2.0 * atr,
+                close - 2.35 * atr,
+                close - 1.65 * atr,
+            )
         };
+        let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+
+        why.push(WhyPoint {
+            short: "Cone".to_string(),
+            detail: format!(
+                "target cone {:.4}..{:.4}",
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi)
+            ),
+            weight: 0.08,
+        });
 
         let mut overlays = base_overlays.clone();
         overlays.push(PatternOverlay::hline(
@@ -238,14 +311,34 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             format!("TGT {:.4}", tgt),
             tgt,
         ));
+        overlays.push(PatternOverlay::cone(
+            PatternOverlayKind::Target,
+            format!(
+                "TGT CONE {:.4}..{:.4}",
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi)
+            ),
+            last.ts_epoch_secs,
+            close,
+            cone_t1,
+            cone_lo.min(cone_hi),
+            cone_lo.max(cone_hi),
+        ));
 
         let (inv_s, tgt_s) = if up_break {
-            (format!("Invalidate < {:.4}", inv), format!("Target ~ {:.4}", tgt))
+            (
+                format!("Invalidate < {:.4}", inv),
+                format!("Target ~ {:.4}", tgt),
+            )
         } else {
-            (format!("Invalidate > {:.4}", inv), format!("Target ~ {:.4}", tgt))
+            (
+                format!("Invalidate > {:.4}", inv),
+                format!("Target ~ {:.4}", tgt),
+            )
         };
 
-        let mut det = Detection::from_raw("Sym Triangle", bias, raw, cal, Some(inv_s), Some(tgt_s), why);
+        let mut det =
+            Detection::from_raw("Sym Triangle", bias, raw, cal, Some(inv_s), Some(tgt_s), why);
         det.overlays = overlays;
         return Some(det);
     }

@@ -5,7 +5,9 @@ use hr_broker::{Broker, BrokerCaps};
 use hr_broker_paper::{PaperBroker, PaperCtx};
 use hr_bus::EngineEvent;
 use hr_core::*;
-use hr_exec::{build_plan, ExecContext, ExecIntent, ExecIntentKind, ExecSettings};
+use hr_exec::{
+    build_plan, ExecContext, ExecIntent, ExecIntentKind, ExecReject, ExecSettings,
+};
 use hr_store::schema::JournalRecord;
 
 const ENTRY_QTY_EPS: f64 = 1e-12;
@@ -182,32 +184,39 @@ fn execute_intent_if_approved(
     let plan = match build_plan(&intent, &ctx) {
         Ok(p) => p,
         Err(rj) => {
-            let action = ActionStatus {
-                symbol: sym.clone(),
-                action: "reject".to_string(),
-                detail: format!("reject: {}", rj.reason),
-            };
-            state.last_action.insert(sym.clone(), action.clone());
-            bus.publish_event(EngineEvent::Action(action));
+            if is_benign_exec_reject(&rj) {
+                publish_exec_deferred(state, bus, &sym, &rj.reason);
+            } else {
+                let action = ActionStatus {
+                    symbol: sym.clone(),
+                    action: "reject".to_string(),
+                    detail: format!("reject: {}", rj.reason),
+                };
+                state.last_action.insert(sym.clone(), action.clone());
+                bus.publish_event(EngineEvent::Action(action));
 
-            bus.publish_event(EngineEvent::Log(LogEntry {
-                epoch_secs: state.now_epoch_secs(),
-                level: LogLevel::Trace,
-                symbol: Some(sym.clone()),
-                message: format!("Exec rejected: {}", rj.reason),
-            }));
-
-            if rj.apply_reject_cooldown {
-                state.set_cooldown_secs(&sym, state.decision_cfg.throttle.cooldown_after_reject_secs);
                 bus.publish_event(EngineEvent::Log(LogEntry {
                     epoch_secs: state.now_epoch_secs(),
-                    level: LogLevel::Info,
+                    level: LogLevel::Trace,
                     symbol: Some(sym.clone()),
-                    message: format!(
-                        "Cooldown set: {sym} {}s (exec reject)",
-                        state.decision_cfg.throttle.cooldown_after_reject_secs
-                    ),
+                    message: format!("Exec rejected: {}", rj.reason),
                 }));
+
+                if rj.apply_reject_cooldown {
+                    state.set_cooldown_secs(
+                        &sym,
+                        state.decision_cfg.throttle.cooldown_after_reject_secs,
+                    );
+                    bus.publish_event(EngineEvent::Log(LogEntry {
+                        epoch_secs: state.now_epoch_secs(),
+                        level: LogLevel::Info,
+                        symbol: Some(sym.clone()),
+                        message: format!(
+                            "Cooldown set: {sym} {}s (exec reject)",
+                            state.decision_cfg.throttle.cooldown_after_reject_secs
+                        ),
+                    }));
+                }
             }
 
             state.pending_intent = None;
@@ -541,6 +550,39 @@ fn extract_close_below_min(exec_reason: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn is_benign_exec_reject(rj: &ExecReject) -> bool {
+    !rj.apply_reject_cooldown || rj.reason.contains("open order exists")
+}
+
+fn publish_exec_deferred(state: &mut EngineState, bus: &hr_bus::Bus, sym: &str, reason: &str) {
+    let detail = format!("defer: {}", reason);
+
+    let already_same = state
+        .last_action
+        .get(sym)
+        .map(|a| a.action == "defer" && a.detail == detail)
+        .unwrap_or(false);
+
+    if already_same {
+        return;
+    }
+
+    let action = ActionStatus {
+        symbol: sym.to_string(),
+        action: "defer".to_string(),
+        detail: detail.clone(),
+    };
+    state.last_action.insert(sym.to_string(), action.clone());
+    bus.publish_event(EngineEvent::Action(action));
+
+    bus.publish_event(EngineEvent::Log(LogEntry {
+        epoch_secs: state.now_epoch_secs(),
+        level: LogLevel::Trace,
+        symbol: Some(sym.to_string()),
+        message: format!("Exec deferred: {}", reason),
+    }));
 }
 
 fn paper_ctx(state: &mut EngineState) -> PaperCtx<'_> {

@@ -2,6 +2,16 @@
 
 use clap::{Parser, Subcommand};
 
+fn parse_boolish(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{other}' (expected one of: 1, 0, true, false, yes, no, on, off)"
+        )),
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "hr-cli")]
 #[command(about = "HoodRunner CLI (SIM/PAPER/BACKTEST) — no API keys required for journal/replay MVP")]
@@ -80,8 +90,9 @@ pub enum Command {
         #[arg(long)]
         max_ticks: Option<u64>,
 
-        /// Force snapshots every tick in the output journal (best for GUI replay). Replay mode only.
-        #[arg(long, default_value = "true")]
+        /// Force snapshots every tick in the output journal (best for GUI replay).
+        /// Accepts 1/0, true/false, yes/no, on/off.
+        #[arg(long, default_value_t = true, value_parser = parse_boolish)]
         snapshot_every_tick: bool,
     },
 
@@ -132,7 +143,8 @@ pub enum Command {
         max_ticks: Option<u64>,
 
         /// Force snapshots every tick in the output journal (best for GUI replay).
-        #[arg(long, default_value = "true")]
+        /// Accepts 1/0, true/false, yes/no, on/off.
+        #[arg(long, default_value_t = true, value_parser = parse_boolish)]
         snapshot_every_tick: bool,
     },
 

@@ -23,6 +23,21 @@ POST_TICKS="${POST_TICKS:-60}"
 MAX_TICKS="${MAX_TICKS:-}"
 SNAPSHOT_EVERY_TICK="${SNAPSHOT_EVERY_TICK:-1}"
 
+normalize_boolish() {
+  local raw="${1:-}"
+  local lower
+
+  lower="$(printf "%s" "$raw" | tr '[:upper:]' '[:lower:]')"
+
+  case "$lower" in
+    1|true|yes|on) printf "%s" "true" ;;
+    0|false|no|off) printf "%s" "false" ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 # parse simple flags
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -73,6 +88,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if ! SNAPSHOT_EVERY_TICK_CLI="$(normalize_boolish "$SNAPSHOT_EVERY_TICK")"; then
+  echo "Invalid SNAPSHOT_EVERY_TICK value: $SNAPSHOT_EVERY_TICK"
+  echo "Expected one of: 1, 0, true, false, yes, no, on, off"
+  exit 2
+fi
+
 # Keep the engine-side env knob in sync for both synthetic and replay-driven runs.
 export HOODRUNNER_SNAPSHOT_EVERY_TICK="$SNAPSHOT_EVERY_TICK"
 
@@ -82,6 +103,10 @@ if [[ -n "$RUN_LABEL" ]]; then
 fi
 echo "Journal:   $JOURNAL"
 echo "Snapshot every tick: $SNAPSHOT_EVERY_TICK"
+
+if [[ -n "${HOODRUNNER_MAX_ENTRY_DIST_ABOVE_GUIDE_BPS:-}" || -n "${HOODRUNNER_MIN_REMAINING_BEST_UPSIDE_BPS:-}" ]]; then
+  echo "Anti-chase: guide_bps=${HOODRUNNER_MAX_ENTRY_DIST_ABOVE_GUIDE_BPS:-engine_default} remain_bps=${HOODRUNNER_MIN_REMAINING_BEST_UPSIDE_BPS:-engine_default}"
+fi
 
 if [[ -n "$INPUT" ]]; then
   echo "Mode:      replay-driven paper"
@@ -110,13 +135,13 @@ if [[ -n "$INPUT" ]]; then
       --journal "$JOURNAL" \
       --post-ticks "$POST_TICKS" \
       --max-ticks "$MAX_TICKS" \
-      --snapshot-every-tick "$SNAPSHOT_EVERY_TICK"
+      --snapshot-every-tick "$SNAPSHOT_EVERY_TICK_CLI"
   else
     cargo run -p hr-cli -- paper \
       --input "$INPUT" \
       --journal "$JOURNAL" \
       --post-ticks "$POST_TICKS" \
-      --snapshot-every-tick "$SNAPSHOT_EVERY_TICK"
+      --snapshot-every-tick "$SNAPSHOT_EVERY_TICK_CLI"
   fi
 else
   # Synthetic paper (SIM engine, writes paper journal).
@@ -125,13 +150,15 @@ else
       --journal "$JOURNAL" \
       --symbol "$SYMBOL" \
       --timeframe "$TF" \
-      --ticks "$TICKS"
+      --ticks "$TICKS" \
+      --snapshot-every-tick "$SNAPSHOT_EVERY_TICK_CLI"
   else
     cargo run -p hr-cli -- paper \
       --journal "$JOURNAL" \
       --symbol "$SYMBOL" \
       --timeframe "$TF" \
-      --secs "$SECS"
+      --secs "$SECS" \
+      --snapshot-every-tick "$SNAPSHOT_EVERY_TICK_CLI"
   fi
 fi
 

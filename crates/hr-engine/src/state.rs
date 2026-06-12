@@ -32,6 +32,32 @@ pub struct OpenSides {
     pub has_sell: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TradeFrequencyProfile {
+    Low,
+    Medium,
+    High,
+}
+
+impl TradeFrequencyProfile {
+    fn from_label(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" | "slow" | "fees" | "fee_aware" => Some(Self::Low),
+            "medium" | "med" | "normal" | "balanced" => Some(Self::Medium),
+            "high" | "fast" | "throughput" | "aggressive" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    fn as_trade_frequency(self) -> TradeFrequency {
+        match self {
+            Self::Low => TradeFrequency::Low,
+            Self::Medium => TradeFrequency::Medium,
+            Self::High => TradeFrequency::High,
+        }
+    }
+}
+
 pub struct EngineState {
     pub rng: StdRng,
 
@@ -266,7 +292,11 @@ impl EngineState {
     pub fn cooldown_remaining_secs(&self, sym: &str) -> u64 {
         let now = self.now_epoch_secs();
         let until = *self.cooldown_until_epoch_secs.get(sym).unwrap_or(&0);
-        if until > now { until - now } else { 0 }
+        if until > now {
+            until - now
+        } else {
+            0
+        }
     }
 
     pub fn set_cooldown_secs(&mut self, sym: &str, secs: u64) {
@@ -352,6 +382,13 @@ impl EngineState {
 fn decision_cfg_from_env() -> DecisionConfig {
     let mut cfg = DecisionConfig::default();
 
+    // Coarse operator-facing trade frequency profile with alias support.
+    if let Some(v) = env_trade_frequency("HOODRUNNER_TRADE_FREQUENCY")
+        .or_else(|| env_trade_frequency("HOODRUNNER_TRADE_PACE"))
+    {
+        apply_trade_frequency_profile(&mut cfg, v);
+    }
+
     if let Some(v) = env_strategy_id("HOODRUNNER_STRATEGY") {
         cfg.strategy = v;
     }
@@ -378,7 +415,55 @@ fn decision_cfg_from_env() -> DecisionConfig {
         cfg.throttle.cooldown_after_reject_secs = v;
     }
 
+    if let Some(v) = env_bool("HOODRUNNER_REQUIRE_TARGET_CONE_FOR_ENTRY") {
+        cfg.require_target_cone_for_entry = v;
+    }
+
+    if let Some(v) = env_f32("HOODRUNNER_MAX_TARGET_CONE_WIDTH_RATIO") {
+        cfg.max_target_cone_width_ratio = v;
+    }
+
+    // Accept both direct pct and operator-facing bps envs.
+    if let Some(v) = env_f32("HOODRUNNER_MIN_TARGET_CONE_UPSIDE_PCT") {
+        cfg.min_target_cone_upside_pct = v;
+    }
+    if let Some(v) = env_f32("HOODRUNNER_EXPECTED_PROFIT_FLOOR_BPS")
+        .or_else(|| env_f32("HOODRUNNER_MIN_TARGET_CONE_UPSIDE_BPS"))
+    {
+        cfg.set_expected_profit_floor_bps(v);
+    }
+
     cfg.sanitized()
+}
+
+fn apply_trade_frequency_profile(cfg: &mut DecisionConfig, profile: TradeFrequencyProfile) {
+    cfg.trade_frequency = profile.as_trade_frequency();
+
+    match profile {
+        TradeFrequencyProfile::Low => {
+            cfg.min_hold_secs = 30;
+            cfg.throttle.min_intent_interval_secs = 5;
+            cfg.throttle.cooldown_after_exit_secs = 24;
+            cfg.throttle.cooldown_after_reject_secs = 8;
+        }
+        TradeFrequencyProfile::Medium => {
+            cfg.min_hold_secs = 20;
+            cfg.throttle.min_intent_interval_secs = 3;
+            cfg.throttle.cooldown_after_exit_secs = 16;
+            cfg.throttle.cooldown_after_reject_secs = 5;
+        }
+        TradeFrequencyProfile::High => {
+            cfg.min_hold_secs = 15;
+            cfg.throttle.min_intent_interval_secs = 1;
+            cfg.throttle.cooldown_after_exit_secs = 8;
+            cfg.throttle.cooldown_after_reject_secs = 2;
+        }
+    }
+}
+
+fn env_trade_frequency(k: &str) -> Option<TradeFrequencyProfile> {
+    let v = std::env::var(k).ok()?;
+    TradeFrequencyProfile::from_label(&v)
 }
 
 fn env_strategy_id(k: &str) -> Option<StrategyId> {
@@ -391,11 +476,15 @@ fn env_strategy_id(k: &str) -> Option<StrategyId> {
 }
 
 fn env_f32(k: &str) -> Option<f32> {
-    std::env::var(k).ok().and_then(|s| s.trim().parse::<f32>().ok())
+    std::env::var(k)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
 }
 
 fn env_u64(k: &str) -> Option<u64> {
-    std::env::var(k).ok().and_then(|s| s.trim().parse::<u64>().ok())
+    std::env::var(k)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 fn env_bool(k: &str) -> Option<bool> {

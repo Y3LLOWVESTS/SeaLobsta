@@ -4,7 +4,8 @@
 name = "hr-data"
 version = "0.1.0"
 edition = "2021"
-license = "UNLICENSED"
+license = "MIT OR Apache-2.0"
+authors = ["Stevan White"]
 
 [dependencies]
 hr-core = { path = "../hr-core" }

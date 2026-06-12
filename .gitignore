@@ -133,3 +133,6 @@ venv/
 codebundle.md 
 /docs 
 /scripts/make_codebundle.sh 
+
+# Local backups created by scripts/install_sealobsta_legal.sh
+.license-backups/

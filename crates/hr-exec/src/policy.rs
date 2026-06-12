@@ -95,11 +95,11 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
         apply_reject_cooldown: true,
     })?;
 
-    // No stacking
+    // No stacking. Treat this as a busy/defer condition, not a cooldown-worthy hard failure.
     if ctx.settings.no_stacking && ctx.has_open_orders {
         return Err(ExecReject {
             reason: "exec: open order exists (no stacking)".to_string(),
-            apply_reject_cooldown: true,
+            apply_reject_cooldown: false,
         });
     }
 
@@ -195,9 +195,7 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
         }
 
         ExecIntentKind::ExitLong => {
-            let mut qty = ctx.pos_qty;
-
-            if qty <= 1e-9 {
+            if ctx.pos_qty <= QTY_EPS {
                 return Err(ExecReject {
                     reason: "exec: no position to exit".to_string(),
                     apply_reject_cooldown: false, // don’t cooldown on “already flat”
@@ -207,8 +205,9 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
             // Caps: order type support (v0.1 market-only)
             ensure_caps_supports(&ctx.caps, OrderType::Market)?;
 
-            // Quantize the full close qty to venue precision.
-            qty = caps_adjust_qty(qty, &ctx.caps, ctx.settings.strict_precision)?;
+            // Close-only precision handling favors exact flattening over leaving immortal dust.
+            let (qty, precision_adj_note) =
+                caps_adjust_close_qty(ctx.pos_qty, &ctx.caps, ctx.settings.strict_precision)?;
 
             if qty <= QTY_EPS {
                 return Err(ExecReject {
@@ -232,10 +231,19 @@ pub fn build_plan(intent: &ExecIntent, ctx: &ExecContext) -> Result<OrderPlan, E
                 });
             }
 
-            let why = match close_adj_note {
-                Some(adj) => format!("ok: exit_long; qty_adj={}; {}; {}", adj, sp.reason, sl.reason),
-                None => format!("ok: exit_long; {}; {}", sp.reason, sl.reason),
-            };
+            let mut why = "ok: exit_long".to_string();
+            if let Some(adj) = precision_adj_note {
+                why.push_str("; qty_adj=");
+                why.push_str(adj);
+            }
+            if let Some(adj) = close_adj_note {
+                why.push_str("; qty_adj=");
+                why.push_str(adj);
+            }
+            why.push_str("; ");
+            why.push_str(&sp.reason);
+            why.push_str("; ");
+            why.push_str(&sl.reason);
 
             Ok(OrderPlan::market(
                 &intent.symbol,
@@ -293,6 +301,37 @@ fn caps_adjust_qty(
     } else {
         Ok((qty * factor).floor() / factor)
     }
+}
+
+fn caps_adjust_close_qty(
+    qty: f64,
+    caps: &BrokerCaps,
+    _strict_precision: bool,
+) -> Result<(f64, Option<&'static str>), ExecReject> {
+    if !qty.is_finite() || qty <= 0.0 {
+        return Err(ExecReject {
+            reason: "exec: qty <= 0".to_string(),
+            apply_reject_cooldown: false,
+        });
+    }
+
+    let Some(p) = caps.qty_precision else {
+        return Ok((qty, None));
+    };
+
+    let factor = 10_f64.powi((p.min(12)) as i32);
+    if !factor.is_finite() || factor <= 0.0 {
+        return Ok((qty, None));
+    }
+
+    let rounded = (qty * factor).round() / factor;
+    if (rounded - qty).abs() <= 1e-12 {
+        return Ok((rounded, None));
+    }
+
+    // For full-position close intents, prefer preserving the exact raw quantity
+    // rather than flooring and leaving uncloseable dust behind.
+    Ok((qty, Some("close_preserve_raw_qty")))
 }
 
 fn quantize_qty_up(qty: f64, caps: &BrokerCaps) -> f64 {
@@ -503,6 +542,28 @@ mod tests {
     }
 
     #[test]
+    fn open_order_exists_is_busy_not_cooldown_worthy() {
+        let intent = ExecIntent {
+            symbol: "TEST-USD".to_string(),
+            kind: ExecIntentKind::EnterLong,
+            reason: "test entry".to_string(),
+        };
+
+        let ctx = ExecContext {
+            quote: Some(test_quote(100.0)),
+            pos_qty: 0.0,
+            has_open_orders: true,
+            entry_qty_override: Some(0.1),
+            caps: test_caps(Some(0.001), Some(1.0), Some(4)),
+            settings: base_settings(),
+        };
+
+        let err = build_plan(&intent, &ctx).expect_err("open order exists should defer");
+        assert!(err.reason.contains("open order exists"));
+        assert!(!err.apply_reject_cooldown);
+    }
+
+    #[test]
     fn exit_long_allows_close_below_min_notional() {
         let intent = ExecIntent {
             symbol: "TEST-USD".to_string(),
@@ -571,6 +632,29 @@ mod tests {
         assert!(plan
             .exec_reason
             .contains("qty_adj=close_below_min_qty_notional"));
+    }
+
+    #[test]
+    fn exit_long_preserves_raw_qty_when_precision_would_leave_dust() {
+        let intent = ExecIntent {
+            symbol: "TEST-USD".to_string(),
+            kind: ExecIntentKind::ExitLong,
+            reason: "test exit".to_string(),
+        };
+
+        let ctx = ExecContext {
+            quote: Some(test_quote(100.0)),
+            pos_qty: 0.0049,
+            has_open_orders: false,
+            entry_qty_override: None,
+            caps: test_caps(None, None, Some(2)),
+            settings: base_settings(),
+        };
+
+        let plan = build_plan(&intent, &ctx).expect("raw close qty should be preserved");
+        assert_eq!(plan.kind, PlannedOrderKind::Exit);
+        approx_eq(plan.orders[0].qty, 0.0049);
+        assert!(plan.exec_reason.contains("qty_adj=close_preserve_raw_qty"));
     }
 
     #[test]

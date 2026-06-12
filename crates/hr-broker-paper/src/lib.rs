@@ -151,13 +151,8 @@ impl PaperBroker {
                 remaining
             };
 
-            let (fill_qty, is_partial) = if o.view.side == OrderSide::Sell {
-                normalize_sell_fill_qty(remaining, proposed_fill_qty, mark)
-            } else {
-                let fill_qty = proposed_fill_qty.clamp(0.0, remaining);
-                let is_partial = fill_qty + QTY_EPS < remaining;
-                (fill_qty, is_partial)
-            };
+            let (fill_qty, is_partial) =
+                normalize_fill_qty(o.view.side, remaining, proposed_fill_qty, mark);
 
             let fill_id = *ctx.next_fill_id;
             *ctx.next_fill_id = ctx.next_fill_id.wrapping_add(1);
@@ -209,8 +204,12 @@ impl PaperBroker {
             }
 
             let remaining_after_fill = (remaining - fill_qty).max(0.0);
-            let remaining_after_fill =
-                normalize_order_remainder(remaining_after_fill, mark, position_dust_flattened);
+            let remaining_after_fill = normalize_order_remainder(
+                o.view.side,
+                remaining_after_fill,
+                mark,
+                position_dust_flattened,
+            );
 
             o.view.qty = remaining_after_fill;
             o.view.updated_epoch_secs = now;
@@ -296,10 +295,19 @@ impl Broker for PaperBroker {
 }
 
 fn is_dust_notional(qty: f64, mark: f64) -> bool {
-    qty.is_finite() && qty > QTY_EPS && mark.is_finite() && mark > 0.0 && (qty * mark) < DUST_MIN_NOTIONAL
+    qty.is_finite()
+        && qty > QTY_EPS
+        && mark.is_finite()
+        && mark > 0.0
+        && (qty * mark) < DUST_MIN_NOTIONAL
 }
 
-fn normalize_sell_fill_qty(remaining: f64, proposed_fill_qty: f64, mark: f64) -> (f64, bool) {
+fn normalize_fill_qty(
+    _side: OrderSide,
+    remaining: f64,
+    proposed_fill_qty: f64,
+    mark: f64,
+) -> (f64, bool) {
     let remaining = remaining.max(0.0);
     if remaining <= QTY_EPS {
         return (0.0, false);
@@ -308,9 +316,9 @@ fn normalize_sell_fill_qty(remaining: f64, proposed_fill_qty: f64, mark: f64) ->
     let mut fill_qty = proposed_fill_qty.clamp(0.0, remaining);
     let mut is_partial = fill_qty + QTY_EPS < remaining;
 
-    // If a SELL partial would leave only dust behind, promote it to a full fill.
-    // This avoids the old behavior where the broker would silently flatten the
-    // residue without a corresponding fill/cashflow, which distorted blotter math.
+    // If a partial fill would leave only dust behind, promote it to a full fill.
+    // This keeps planned qty and realized qty aligned much better and avoids
+    // silent half-entry / half-exit artifacts caused by dust remainder cleanup.
     if is_partial {
         let rem_after = (remaining - fill_qty).max(0.0);
         if rem_after > QTY_EPS && is_dust_notional(rem_after, mark) {
@@ -327,22 +335,32 @@ fn should_flatten_dust_position(qty_after: f64, mark: f64) -> bool {
 }
 
 fn normalize_order_remainder(
+    side: OrderSide,
     remaining_after_fill: f64,
     mark: f64,
     position_dust_flattened: bool,
 ) -> f64 {
     let remaining_after_fill = remaining_after_fill.max(0.0);
 
-    // Dust cleanup on the order remainder:
-    // if the leftover slice is tiny, close it out so it doesn't keep a working
-    // order around and create “open order exists” churn.
-    if remaining_after_fill <= QTY_EPS
-        || is_dust_notional(remaining_after_fill, mark)
-        || position_dust_flattened
-    {
-        0.0
-    } else {
-        remaining_after_fill
+    if remaining_after_fill <= QTY_EPS || position_dust_flattened {
+        return 0.0;
+    }
+
+    match side {
+        // For SELLs, dust remainder should be cleared so we do not keep a tiny
+        // working liquidation order alive and generate churn.
+        OrderSide::Sell => {
+            if is_dust_notional(remaining_after_fill, mark) {
+                0.0
+            } else {
+                remaining_after_fill
+            }
+        }
+
+        // For BUYs, do not silently clear a dust remainder here. Doing so can
+        // shrink an intended entry without a corresponding fill, which is exactly
+        // what created the plan_qty vs realized_qty mismatch we observed.
+        OrderSide::Buy => remaining_after_fill,
     }
 }
 
@@ -387,14 +405,21 @@ mod tests {
 
     #[test]
     fn sell_partial_that_would_leave_dust_is_promoted_to_full_fill() {
-        let (fill_qty, is_partial) = normalize_sell_fill_qty(0.01, 0.005, 100.0);
+        let (fill_qty, is_partial) = normalize_fill_qty(OrderSide::Sell, 0.01, 0.005, 100.0);
         assert_eq!(fill_qty, 0.01);
         assert!(!is_partial);
     }
 
     #[test]
-    fn sell_partial_that_leaves_non_dust_stays_partial() {
-        let (fill_qty, is_partial) = normalize_sell_fill_qty(0.05, 0.02, 100.0);
+    fn buy_partial_that_would_leave_dust_is_promoted_to_full_fill() {
+        let (fill_qty, is_partial) = normalize_fill_qty(OrderSide::Buy, 0.018, 0.009, 110.0);
+        assert_eq!(fill_qty, 0.018);
+        assert!(!is_partial);
+    }
+
+    #[test]
+    fn partial_that_leaves_non_dust_stays_partial() {
+        let (fill_qty, is_partial) = normalize_fill_qty(OrderSide::Buy, 0.05, 0.02, 100.0);
         assert_eq!(fill_qty, 0.02);
         assert!(is_partial);
     }
@@ -406,10 +431,38 @@ mod tests {
     }
 
     #[test]
-    fn tiny_remainder_is_cleared_from_working_order() {
-        assert_eq!(normalize_order_remainder(0.005, 100.0, false), 0.0); // $0.50 dust
-        assert_eq!(normalize_order_remainder(0.0, 100.0, false), 0.0);
-        assert_eq!(normalize_order_remainder(0.02, 100.0, true), 0.0);
-        assert_eq!(normalize_order_remainder(0.02, 100.0, false), 0.02);
+    fn sell_dust_remainder_is_cleared_from_working_order() {
+        assert_eq!(
+            normalize_order_remainder(OrderSide::Sell, 0.005, 100.0, false),
+            0.0
+        ); // $0.50 dust
+    }
+
+    #[test]
+    fn buy_dust_remainder_is_not_silently_cleared() {
+        assert_eq!(
+            normalize_order_remainder(OrderSide::Buy, 0.005, 100.0, false),
+            0.005
+        ); // preserve buy remainder
+    }
+
+    #[test]
+    fn zero_or_cleanup_remainder_is_cleared() {
+        assert_eq!(
+            normalize_order_remainder(OrderSide::Buy, 0.0, 100.0, false),
+            0.0
+        );
+        assert_eq!(
+            normalize_order_remainder(OrderSide::Sell, 0.02, 100.0, true),
+            0.0
+        );
+    }
+
+    #[test]
+    fn non_dust_sell_remainder_is_preserved() {
+        assert_eq!(
+            normalize_order_remainder(OrderSide::Sell, 0.02, 100.0, false),
+            0.02
+        );
     }
 }

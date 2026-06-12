@@ -84,6 +84,9 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
         let inv_p = sup + 0.75 * atr;
         let tgt_p = close - 2.0 * atr;
+        let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+        let cone_lo = close - 2.35 * atr;
+        let cone_hi = close - 1.65 * atr;
 
         let mut why = Vec::new();
         why.push(WhyPoint {
@@ -119,6 +122,15 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             PatternOverlay::hline(PatternOverlayKind::Level, format!("SUP {:.4}", sup), sup),
             PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv_p), inv_p),
             PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt_p), tgt_p),
+            PatternOverlay::cone(
+                PatternOverlayKind::Target,
+                format!("TGT CONE {:.4}..{:.4}", cone_lo.min(cone_hi), cone_lo.max(cone_hi)),
+                last.ts_epoch_secs,
+                close,
+                cone_t1,
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi),
+            ),
         ];
 
         return Some(det);
@@ -130,6 +142,9 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
         let inv_p = res - 0.75 * atr;
         let tgt_p = close + 2.0 * atr;
+        let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+        let cone_lo = close + 1.65 * atr;
+        let cone_hi = close + 2.35 * atr;
 
         let mut why = Vec::new();
         why.push(WhyPoint {
@@ -165,6 +180,15 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
             PatternOverlay::hline(PatternOverlayKind::Level, format!("SUP {:.4}", sup), sup),
             PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv_p), inv_p),
             PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt_p), tgt_p),
+            PatternOverlay::cone(
+                PatternOverlayKind::Target,
+                format!("TGT CONE {:.4}..{:.4}", cone_lo.min(cone_hi), cone_lo.max(cone_hi)),
+                last.ts_epoch_secs,
+                close,
+                cone_t1,
+                cone_lo.min(cone_hi),
+                cone_lo.max(cone_hi),
+            ),
         ];
 
         return Some(det);

@@ -1,0 +1,15 @@
+SeaLobsta is dual-licensed under either of the following licenses, at your option:
+
+* MIT License — see `LICENSE-MIT`
+* Apache License, Version 2.0 — see `LICENSE-APACHE`
+
+SPDX-License-Identifier: MIT OR Apache-2.0
+
+Unless a file, directory, dependency, dataset, model, fixture, asset, or other
+component states otherwise, first-party SeaLobsta source code is offered under
+this dual-license choice. Third-party components remain subject to their own
+licenses, notices, and terms.
+
+`NOTICE` and `DISCLAIMER.md` provide attribution and important project-risk
+information. They are informational and do not modify or add restrictions to
+the MIT License or Apache License 2.0.

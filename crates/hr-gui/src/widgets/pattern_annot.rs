@@ -97,6 +97,17 @@ pub fn add(p: &mut PlotBuilder, candles: &[Candle], pat: &PatternTop, filter: Ov
                 } => {
                     p.zone(map_kind(*kind), label.clone(), *zt0, *zt1, *lo, *hi);
                 }
+                PatternOverlay::Cone {
+                    kind,
+                    label,
+                    t0: ct0,
+                    p0,
+                    t1: ct1,
+                    lo1,
+                    hi1,
+                } => {
+                    p.cone(map_kind(*kind), label.clone(), *ct0, *p0, *ct1, *lo1, *hi1);
+                }
             }
         }
         return;

@@ -1,5 +1,3 @@
-// crates/hr-gui/src/tabs/mod.rs
-
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +14,14 @@ pub struct Tabs {
 
 impl Default for Tabs {
     fn default() -> Self {
-        Self { active: Tab::Overview }
+        let replay = std::env::var("HOODRUNNER_REPLAY")
+            .ok()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        Self {
+            active: if replay { Tab::Patterns } else { Tab::Overview },
+        }
     }
 }
 

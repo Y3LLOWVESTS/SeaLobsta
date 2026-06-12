@@ -1,9 +1,13 @@
-// crates/hr-gui/src/tabs/logs.rs
 use crate::model::UiModel;
 use eframe::egui;
 use hr_core::LogLevel;
 
 pub fn logs_panel(ui: &mut egui::Ui, m: &mut UiModel) {
+    if m.is_replay_mode() {
+        replay_hydration_banner(ui, m);
+        ui.add_space(6.0);
+    }
+
     ui.horizontal(|ui| {
         ui.heading("Event log");
         ui.separator();
@@ -58,6 +62,12 @@ pub fn logs_panel(ui: &mut egui::Ui, m: &mut UiModel) {
 pub fn logs_panel_main(ui: &mut egui::Ui, m: &mut UiModel) {
     ui.heading("Logs (full)");
     ui.add_space(8.0);
+
+    if m.is_replay_mode() {
+        replay_hydration_banner(ui, m);
+        ui.add_space(8.0);
+    }
+
     egui::ScrollArea::vertical().show(ui, |ui| {
         for le in m.logs.iter() {
             ui.horizontal(|ui| {
@@ -72,6 +82,19 @@ pub fn logs_panel_main(ui: &mut egui::Ui, m: &mut UiModel) {
     });
 }
 
+fn replay_hydration_banner(ui: &mut egui::Ui, m: &UiModel) {
+    ui.group(|ui| {
+        ui.label(format!(
+            "Replay hydration: symbols={} | selected={} | base_candles={} | status={} | detail={}",
+            m.replay_symbol_count(),
+            m.selected_symbol,
+            m.replay_base_candle_count_for(&m.selected_symbol),
+            yes_no(m.selected_symbol_has_status()),
+            yes_no(m.selected_symbol_has_detail())
+        ));
+    });
+}
+
 fn level_combo(ui: &mut egui::Ui, lvl: &mut LogLevel) {
     egui::ComboBox::from_id_source("level_combo")
         .selected_text(lvl.label())
@@ -81,4 +104,8 @@ fn level_combo(ui: &mut egui::Ui, lvl: &mut LogLevel) {
             ui.selectable_value(lvl, LogLevel::Warn, LogLevel::Warn.label());
             ui.selectable_value(lvl, LogLevel::Error, LogLevel::Error.label());
         });
+}
+
+fn yes_no(v: bool) -> &'static str {
+    if v { "yes" } else { "no" }
 }

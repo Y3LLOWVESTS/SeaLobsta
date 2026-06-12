@@ -1,5 +1,3 @@
-// crates/hr-patterns/src/detectors/range_rejection.rs
-
 use crate::context::PatternContext;
 use crate::score::{self, weighted01, Calibration};
 use hr_core::{Bias, PatternOverlay, PatternOverlayKind, WhyPoint};
@@ -67,6 +65,9 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
             let inv = res + 0.60 * atr;
             let tgt = (res + sup) * 0.5; // mean of range
+            let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+            let cone_lo = last.close - 2.35 * atr;
+            let cone_hi = last.close - 1.65 * atr;
 
             let mut why = Vec::new();
             why.push(WhyPoint {
@@ -99,6 +100,15 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 ),
                 weight: 0.20,
             });
+            why.push(WhyPoint {
+                short: "Cone".to_string(),
+                detail: format!(
+                    "target cone {:.4}..{:.4}",
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi)
+                ),
+                weight: 0.08,
+            });
             why.append(&mut why_extra);
 
             // Calibration: range rejection is useful but can be noisy → conservative.
@@ -126,8 +136,29 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                     res - reclaim,
                     res + pierce,
                 ),
-                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
-                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Invalidation,
+                    format!("INV {:.4}", inv),
+                    inv,
+                ),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Target,
+                    format!("TGT {:.4}", tgt),
+                    tgt,
+                ),
+                PatternOverlay::cone(
+                    PatternOverlayKind::Target,
+                    format!(
+                        "TGT CONE {:.4}..{:.4}",
+                        cone_lo.min(cone_hi),
+                        cone_lo.max(cone_hi)
+                    ),
+                    last.ts_epoch_secs,
+                    last.close,
+                    cone_t1,
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi),
+                ),
             ];
 
             return Some(det);
@@ -146,6 +177,9 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
 
             let inv = sup - 0.60 * atr;
             let tgt = (res + sup) * 0.5;
+            let cone_t1 = last.ts_epoch_secs + (last.timeframe.secs() * 8);
+            let cone_lo = last.close + 1.65 * atr;
+            let cone_hi = last.close + 2.35 * atr;
 
             let mut why = Vec::new();
             why.push(WhyPoint {
@@ -178,6 +212,15 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                 ),
                 weight: 0.20,
             });
+            why.push(WhyPoint {
+                short: "Cone".to_string(),
+                detail: format!(
+                    "target cone {:.4}..{:.4}",
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi)
+                ),
+                weight: 0.08,
+            });
             why.append(&mut why_extra);
 
             let cal = Calibration::new(0.43, 0.90, 1.7);
@@ -203,8 +246,29 @@ pub fn detect(ctx: &PatternContext) -> Option<Detection> {
                     sup - pierce,
                     sup + reclaim,
                 ),
-                PatternOverlay::hline(PatternOverlayKind::Invalidation, format!("INV {:.4}", inv), inv),
-                PatternOverlay::hline(PatternOverlayKind::Target, format!("TGT {:.4}", tgt), tgt),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Invalidation,
+                    format!("INV {:.4}", inv),
+                    inv,
+                ),
+                PatternOverlay::hline(
+                    PatternOverlayKind::Target,
+                    format!("TGT {:.4}", tgt),
+                    tgt,
+                ),
+                PatternOverlay::cone(
+                    PatternOverlayKind::Target,
+                    format!(
+                        "TGT CONE {:.4}..{:.4}",
+                        cone_lo.min(cone_hi),
+                        cone_lo.max(cone_hi)
+                    ),
+                    last.ts_epoch_secs,
+                    last.close,
+                    cone_t1,
+                    cone_lo.min(cone_hi),
+                    cone_lo.max(cone_hi),
+                ),
             ];
 
             return Some(det);

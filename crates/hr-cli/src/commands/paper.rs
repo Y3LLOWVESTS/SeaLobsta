@@ -9,6 +9,8 @@ use crate::commands::run;
 const SNAPSHOT_ENV: &str = "HOODRUNNER_SNAPSHOT_EVERY_TICK";
 const PAPER_FINALIZE_ENV: &str = "HOODRUNNER_PAPER_FINALIZE";
 const PAPER_DRAIN_SECS_ENV: &str = "HOODRUNNER_PAPER_DRAIN_SECS";
+const ANTI_CHASE_GUIDE_ENV: &str = "HOODRUNNER_MAX_ENTRY_DIST_ABOVE_GUIDE_BPS";
+const ANTI_CHASE_REMAIN_ENV: &str = "HOODRUNNER_MIN_REMAINING_BEST_UPSIDE_BPS";
 
 struct EnvGuard {
     key: &'static str,
@@ -56,6 +58,13 @@ fn env_u64(key: &str, default: u64) -> u64 {
     }
 }
 
+fn env_string(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn default_paper_output_from_input(input: &str) -> String {
     let s = input.trim();
     if let Some(stripped) = s.strip_suffix(".jsonl") {
@@ -90,6 +99,30 @@ fn ensure_parent_dir(path: &str) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn effective_tick_mode_finalize(mut finalize: run::RunFinalizeOptions) -> run::RunFinalizeOptions {
+    if finalize.flatten_at_end && finalize.drain_secs > 0 {
+        println!(
+            "NOTE: paper(synth,ticks) disables finalize_at_end for now because the inline tick runner cannot inject an end-of-run flatten/drain sequence yet."
+        );
+        println!(
+            "NOTE: use wall-clock paper mode for official flat-at-end guardrail confirmation."
+        );
+        finalize.flatten_at_end = false;
+        finalize.drain_secs = 0;
+    }
+
+    finalize
+}
+
+fn print_optional_decision_envs() {
+    if let Some(v) = env_string(ANTI_CHASE_GUIDE_ENV) {
+        println!("hr-cli: paper(synth) env {}={}", ANTI_CHASE_GUIDE_ENV, v);
+    }
+    if let Some(v) = env_string(ANTI_CHASE_REMAIN_ENV) {
+        println!("hr-cli: paper(synth) env {}={}", ANTI_CHASE_REMAIN_ENV, v);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -140,7 +173,9 @@ pub fn paper(
                     a, b, predicted_ticks
                 );
                 println!("WARN: this usually means the journal was appended across multiple sessions.");
-                println!("WARN: recommended: re-capture without --append (or delete the input file first).");
+                println!(
+                    "WARN: recommended: re-capture without --append (or delete the input file first)."
+                );
 
                 if max_ticks.is_none() {
                     max_ticks = Some(50_000);
@@ -216,15 +251,26 @@ pub fn paper(
         EnvGuard::set_or_unset(SNAPSHOT_ENV, None)
     };
 
-    let finalize_opts = run::RunFinalizeOptions {
+    let requested_finalize_opts = run::RunFinalizeOptions {
         flatten_at_end: env_bool(PAPER_FINALIZE_ENV, true),
         drain_secs: env_u64(PAPER_DRAIN_SECS_ENV, 12),
     };
 
+    let finalize_opts = if ticks.is_some() {
+        effective_tick_mode_finalize(requested_finalize_opts)
+    } else {
+        requested_finalize_opts
+    };
+
     println!(
-        "hr-cli: paper(synth) finalize_at_end={} drain_secs={}",
-        finalize_opts.flatten_at_end, finalize_opts.drain_secs
+        "hr-cli: paper(synth) finalize_requested={} drain_requested={} finalize_effective={} drain_effective={}",
+        requested_finalize_opts.flatten_at_end,
+        requested_finalize_opts.drain_secs,
+        finalize_opts.flatten_at_end,
+        finalize_opts.drain_secs
     );
+
+    print_optional_decision_envs();
 
     // Reuse the existing headless runner, but ensure we always journal.
     if let Some(n) = ticks {

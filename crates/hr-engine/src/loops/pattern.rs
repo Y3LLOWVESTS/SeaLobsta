@@ -8,9 +8,14 @@ pub fn tick(state: &mut EngineState, bus: &hr_bus::Bus) {
     let tf_ui = state.focus.timeframe;
     let tf_base = state.candles.base_timeframe();
 
+    // Speed policy:
+    // - if trade_all is on, keep non-focus watchlist rows fresher (every 2 ticks)
+    // - if trade_all is off, prioritize the focus symbol and refresh non-focus rows
+    //   much less often so headless/paper runs spend less time on unused symbols
+    let non_focus_stride = if state.decision_cfg.trade_all { 2 } else { 8 };
+
     for sym in state.symbols.clone() {
-        // Keep watchlist “alive” but cheaper: update non-focus less frequently.
-        if sym != state.focus.symbol && (state.tick % 2 == 1) {
+        if sym != state.focus.symbol && (state.tick % non_focus_stride != 0) {
             continue;
         }
 
